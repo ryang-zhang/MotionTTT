@@ -1,0 +1,152 @@
+# YAML values take precedence over launcher defaults/environment variables.
+# Null runtime fields use the launcher's local paths and timestamped run name.
+# Relative paths are resolved from the MotionWAM directory containing the launcher.
+run_id: null
+run_root_dir: null
+seed: 42
+trackers: [jsonl, wandb]
+wandb_entity: offline
+wandb_project: MotionTTT_simple_24_v20_full
+is_debug: false
+
+framework:
+  name: DiT4DiT
+  cosmos25:
+    future_num_inference_steps: 1
+    future_loss_type: flow_matching
+    extract_layer: 17
+    base_model: null
+    attn_implementation: flash_attention_2
+    # Offline sharded prompt cache. The launcher supplies the concrete path.
+    prompt_embeds_path: null
+    # The launcher provides a validated offline cache. Skip loading the 7B text
+    # encoder/tokenizer during model construction, including on CPU.
+    load_text_encoder: false
+    expected_prompt: null
+    prompt_cache_lru_size: 4
+    # Cache only the frozen encoder output. The Transformer text projection
+    # must stay live so video loss can train it along with the video blocks.
+    cache_projected_prompt_embeds: false
+    projected_prompt_cache_size: 256
+    offload_text_encoder_after_load: true
+    vl_hidden_dim: 2048
+    training: joint
+    compute_future_video_loss: true
+    early_exit_after_extract: false
+    # Disable autograd only for the detached feature Transformer call.
+    # The separate flow-matching video supervision call keeps its gradients.
+    feature_forward_no_grad: true
+    flow_matching:
+      time_distribution: logit_normal
+      high_sigma_ratio: 0.05
+      high_sigma_min: 0.98
+    conditional_frame_timestep: 0.0001
+
+  action_model:
+    action_model_type: DiT-B
+    # DiT-B block width is 12 * 64 = 768. hidden_size below belongs to
+    # the state/action projection MLP and is not the Action DiT width.
+    hidden_size: 2560
+    num_register_tokens: 16
+    add_pos_embed: true
+    max_seq_len: 1024
+    # Match the K=4 MotionTTT checkpoint, including its trained TTT/register tokens.
+    # simple-24-v20 provides 36 action / 64 transformed state channels; the
+    # loader zero-pads the missing head channels and marks them invalid in masks.
+    action_dim: 38
+    state_dim: 68
+    future_action_window_size: 49
+    action_horizon: 50
+    past_action_window_size: 0
+    repeated_diffusion_steps: 1
+    noise_beta_alpha: 1.5
+    noise_beta_beta: 1.0
+    noise_s: 0.999
+    num_timestep_buckets: 1000
+    num_inference_timesteps: 4
+    num_target_vision_tokens: 32
+    diffusion_model_cfg:
+      cross_attention_dim: 2048
+      dropout: 0.2
+      final_dropout: true
+      interleave_self_attention: true
+      norm_type: ada_norm
+      num_layers: 16
+      output_dim: 2560
+      positional_embeddings: null
+      ttt_enabled: true
+      ttt_memory_hidden_dim: 1536
+      ttt_memory_summary: true
+      ttt_memory_summary_rank: 0
+      ttt_base_inner_lr: 0.1
+      ttt_gate_init: 0.001
+      ttt_rope_theta: 10000.0
+
+datasets:
+  vla_data:
+    dataset_py: lerobot_datasets
+    data_root_dir: null
+    data_mix: simple_24_v20
+    include_state: true
+    action_type: joint_position
+    default_image_resolution: [3, 224, 224]
+    # Global batch = per_device_batch_size * processes * gradient_accumulation_steps.
+    per_device_batch_size: 4
+    num_workers: 4
+    # K=4 needs 140 frames and retains 1471 of the 1574 source episodes.
+    # Overlapping action chunks: [0,50), [30,80), [60,110), [90,140).
+    sequence_length: 4
+    sequence_action_horizon: 50
+    sequence_anchor_stride: 30
+    # Sequence starts within each episode: 0, 110, 220, ... (full chunks only).
+    sequence_start_stride: 110
+    # Set this to a generated index directory once startup-time enumeration
+    # becomes a bottleneck. Null works immediately with simple-24-v20.
+    sequence_index_rel: null
+    # Null: shuffle all sequence windows without source balancing/replacement.
+    sequence_sampling_alpha: null
+    verify_sequence_video_paths: true
+    compact_all_steps: true
+    load_all_data_for_training: true
+    # Future frames supervise Cosmos with a separate full video forward.
+    load_future_video_frames: true
+    obs: ["rs_view"]
+    image_size: [224, 224]
+    delete_pause_frame: false
+    video_delta_indices: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    # Preserve the checkpoint interface; padded head channels are not supervised.
+    max_state_dim: 68
+    max_action_dim: 38
+    action_video_freq_ratio: 2
+
+trainer:
+  # Null uses the launcher's compatible K=4 MotionTTT checkpoint.
+  pretrained_checkpoint: null
+  # Match the original train_g1.sh training schedule and learning rates.
+  max_train_steps: 4000
+  num_warmup_steps: 600
+  save_interval: 58
+  eval_interval: 29
+  learning_rate:
+    base: 3.0e-05
+    backbone_interface: 1.0e-05
+    action_model: 1.0e-04
+  lr_scheduler_type: cosine_with_min_lr
+  scheduler_specific_kwargs:
+    min_lr: 5.0e-07
+  freeze_modules: backbone_interface.extractor.text_encoder,backbone_interface.extractor.vae
+  # Empty allowlist enables every module except the frozen paths above.
+  trainable_modules: ""
+  loss_scale:
+    future_video: 1.0
+  repeated_diffusion_steps: 4
+  logging_frequency: 29
+  gradient_clipping: 1.0
+  gradient_accumulation_steps: 4
+  enable_gradient_checkpointing: true
+  optimizer:
+    name: AdamW
+    betas: [0.9, 0.95]
+    eps: 1.0e-08
+    weight_decay: 1.0e-08
+  is_resume: false

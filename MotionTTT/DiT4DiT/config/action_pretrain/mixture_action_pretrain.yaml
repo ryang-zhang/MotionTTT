@@ -1,0 +1,205 @@
+run_id: dit4dit_mixture_action_pretrain
+run_root_dir: results/Checkpoints
+seed: 42
+trackers: [jsonl, wandb]
+wandb_entity: your_wandb_entity
+wandb_project: DiT4DiT
+is_debug: false
+
+framework:
+  name: DiT4DiT
+  cosmos25:
+    # "joint" = backbone produces hidden_states for the action head AND a
+    # future-video flow-matching loss. Stage-2 inherits this from the
+    # existing joint path; the stage-1 video-only backbone weights can be
+    # loaded via trainer.pretrained_checkpoint below.
+    training: joint
+    future_num_inference_steps: 2
+    future_loss_type: flow_matching
+    extract_layer: 17
+    base_model: /data/nas_ray/project/rx/model/Cosmos-Predict2.5-2B
+    attn_implementation: flash_attention_2
+    vl_hidden_dim: 2048
+    flow_matching:
+      time_distribution: uniform
+      high_sigma_ratio: null
+      high_sigma_min: null
+    conditional_frame_timestep: 0.0001
+
+  action_model:
+    action_model_type: DiT-B
+    hidden_size: 2560
+    add_pos_embed: True
+    max_seq_len: 1024
+    # Match the largest source (gr1_fourier_44); embodiment-specific masks
+    # zero-out the unused trailing dims for smaller sources.
+    action_dim: 48
+    state_dim: 64
+    # Predict an action chunk spanning `action_horizon` future steps.
+    # future_action_window_size + 1 = action_horizon; pick something that
+    # works across all sources' episode lengths.
+    future_action_window_size: 15
+    action_horizon: 16
+    past_action_window_size: 0
+    repeated_diffusion_steps: 4
+    noise_beta_alpha: 1.5
+    noise_beta_beta: 1.0
+    noise_s: 0.999
+    num_timestep_buckets: 1000
+    num_inference_timesteps: 4
+    num_target_vision_tokens: 32
+    # Stage-2 multi-embodiment switch -- enables CategorySpecificMLP projectors.
+    multi_embodiment: true
+    max_num_embodiments: 32
+    diffusion_model_cfg:
+      cross_attention_dim: 2048
+      dropout: 0.2
+      final_dropout: true
+      interleave_self_attention: true
+      norm_type: "ada_norm"
+      num_layers: 16
+      output_dim: 2560
+      positional_embeddings: null
+
+
+datasets:
+  vla_data:
+    dataset_py: action_mixture
+
+    per_device_batch_size: 4
+    image_size: [224, 224]
+    # 49 raw frames @ downstream fps; ratio=6 -> 9 sampled frames (1 cond + 8 future),
+    # matches stage-1 video pretrain settings.
+    video_delta_indices: [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48]
+    action_video_freq_ratio: 6
+    action_chunk_size: 16       # must equal action_horizon
+    max_action_dim: 48
+    max_state_dim: 64
+    num_workers: 4
+    video_backend: auto
+
+    # Weighted mixture (will be normalized to sum to 1).
+    # Recommended domain budgeting:
+    #   Downstream-aligned (G1 real-ish) 60%: psi_real, psi_simple, unifolm, g1edu, humanoid_g1
+    #   GR1 (sim + real)                  40%: gr00t_sim_gr1, gr00t_teleop_gr1_robot
+    # Within each domain, weights scaled roughly by sqrt(episodes) so no one
+    # source dominates. Tune after initial runs.
+    sources:
+      # --- GR1 Fourier (embodiment 0) ---
+      - type: lerobot_multi
+        root: /data/nas_ray/project/rx/dataset/PhysicalAI-Robotics-GR00T-X-Embodiment-Sim
+        pattern: "gr1_*"
+        video_subdir: observation.images.ego_view
+        video_backend: decord
+        assembler: gr00t_gr1
+        embodiment: gr1_fourier_44
+        weight: 0.25
+        name: gr00t_sim_gr1
+
+      - type: lerobot
+        root: /data/nas_ray/project/rx/dataset/PhysicalAI-Robotics-GR00T-Teleop-GR1/GR1_robot
+        video_subdir: observation.images.ego_view_freq20
+        video_backend: decord
+        assembler: gr00t_gr1
+        embodiment: gr1_fourier_44
+        weight: 0.15
+        name: gr00t_teleop_gr1_robot
+
+      # --- Psi G1 (embodiment 1) ---
+      - type: lerobot_multi
+        root: /data/nas_ray/project/rx/dataset/psi/real
+        pattern: "*"
+        video_subdir: egocentric
+        video_backend: decord
+        assembler: psi_g1
+        embodiment: g1_psi_36
+        weight: 0.12
+        name: psi_real
+
+      - type: lerobot_multi
+        root: /data/nas_ray/project/rx/dataset/psi/simple
+        pattern: "*"
+        video_subdir: egocentric
+        video_backend: decord
+        assembler: psi_g1
+        embodiment: g1_psi_36
+        weight: 0.08
+        name: psi_simple
+
+      # --- UnifoLM G1 (embodiment 2, v3 layout) ---
+      - type: lerobot_v3_multi
+        root: /data/nas_ray/project/rx/dataset/UnifoLM_WBT_teli
+        pattern: "*"
+        video_key: observation.images.head_stereo_left
+        video_backend: auto
+        assembler: unifolm
+        embodiment: g1_unifolm_36
+        weight: 0.10
+        name: unifolm_wbt
+
+      # --- G1edu (embodiment 3) ---
+      # G1edu-u3 has mixed H.264 / AV1 encoding across task subdirs;
+      # auto lets each file pick decord vs torchcodec.
+      - type: lerobot_multi_prefix
+        root: /data/nas_ray/project/rx/dataset/RoboCOIN
+        patterns: ["G1edu-u3_*"]
+        video_backend: auto
+        assembler: g1edu
+        embodiment: g1edu_28
+        weight: 0.15
+        name: robocoin_g1edu
+
+      # --- Humanoid-Everyday G1 only (embodiment 4) ---
+      - type: lerobot
+        root: /data/nas_ray/project/rx/dataset/humanoid-everyday
+        video_subdir: egocentric
+        video_backend: decord
+        assembler: humanoid_g1
+        embodiment: humanoid_g1_28
+        robot_type_filter: g1          # drop h1 episodes
+        weight: 0.15
+        name: humanoid_everyday_g1
+
+
+trainer:
+  epochs: 100
+  max_train_steps: 200000
+  num_warmup_steps: 2000
+  save_interval: 5000
+  eval_interval: 1000000      # keep eval off for now (embodiment eval is per-source)
+  learning_rate:
+    base: 1e-05
+    backbone_interface: 1.0e-05
+    action_model: 1.0e-04
+  lr_scheduler_type: cosine_with_min_lr
+  scheduler_specific_kwargs:
+    min_lr: 5.0e-07
+  # Freeze the backbone's text_encoder + VAE (big, and fine-tuning them is
+  # usually harmful); action head + DiT trunk stay trainable.
+  freeze_modules: 'backbone_interface.extractor.text_encoder,backbone_interface.extractor.vae'
+  max_grad_norm: 1.0
+  warmup_ratio: 0.1
+  weight_decay: 0.0
+  logging_frequency: 10
+  gradient_clipping: 1.0
+  gradient_accumulation_steps: 1
+  repeated_diffusion_steps: 4
+
+  # Stage-1 -> stage-2 handoff: load only the backbone from stage-1 video ckpt,
+  # everything else (action head, pos embed, DiT trunk) is re-initialized here.
+  # Leave null for a smoke test.
+  pretrained_checkpoint: "/data/nas_ray/home/teli.ma/Code/DiT4DiT/playground/Checkpoints_pretrain/dit4dit_pretrain_v1/final_model/pytorch_model.pt"
+  reload_modules: ["backbone_interface"]
+  is_resume: false
+
+  loss_scale:
+    future_video: 0.1   # auxiliary; action loss dominates in stage-2
+
+  optimizer:
+    name: AdamW
+    betas: [0.9, 0.95]
+    eps: 1.0e-08
+    weight_decay: 1.0e-08
+
+  enable_gradient_checkpointing: true
+  enable_mixed_precision_training: true

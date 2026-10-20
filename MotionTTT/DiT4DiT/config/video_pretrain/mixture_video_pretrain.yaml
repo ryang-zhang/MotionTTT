@@ -1,0 +1,197 @@
+run_id: dit4dit_mixture_video_pretrain
+run_root_dir: results/Checkpoints
+seed: 42
+trackers: [jsonl, wandb]
+wandb_entity: your_wandb_entity
+wandb_project: DiT4DiT
+is_debug: false
+
+framework:
+  name: DiT4DiT
+  cosmos25:
+    training: video
+    future_num_inference_steps: 2
+    future_loss_type: flow_matching
+    extract_layer: 17
+    base_model: /data/nas_ray/project/rx/model/Cosmos-Predict2.5-2B
+    attn_implementation: flash_attention_2
+    vl_hidden_dim: 2048
+    flow_matching:
+      time_distribution: uniform
+      high_sigma_ratio: null
+      high_sigma_min: null
+    conditional_frame_timestep: 0.0001
+
+  # Placeholder, unused in video-only.
+  action_model:
+    action_model_type: DiT-B
+    hidden_size: 2560
+    add_pos_embed: True
+    max_seq_len: 1024
+    action_dim: 32
+    state_dim: 64
+    future_action_window_size: 15
+    action_horizon: 16
+    past_action_window_size: 0
+    repeated_diffusion_steps: 8
+    noise_beta_alpha: 1.5
+    noise_beta_beta: 1.0
+    noise_s: 0.999
+    num_timestep_buckets: 1000
+    num_inference_timesteps: 4
+    num_target_vision_tokens: 32
+    diffusion_model_cfg:
+      cross_attention_dim: 2048
+      dropout: 0.2
+      final_dropout: true
+      interleave_self_attention: true
+      norm_type: "ada_norm"
+      num_layers: 16
+      output_dim: 2560
+      positional_embeddings: null
+
+
+datasets:
+
+  vla_data:
+    dataset_py: video_mixture
+
+    # Shared sampling params (applied to every source)
+    per_device_batch_size: 4
+    image_size: [224, 224]
+    # 49-frame span @30fps = 1.60s, aligned with action_horizon=50
+    video_delta_indices: [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48]
+    action_video_freq_ratio: 6
+    samples_per_episode: 1
+    num_workers: 4
+
+    # Weighted mixture. Weights are relative (will be normalized to sum to 1).
+    #
+    # Per-source `video_backend` selects the decoder:
+    #   decord     - fastest, no AV1 support (H.264 only)
+    #   torchcodec - fast AV1, but needs system ffmpeg 4-7 + libdav1d
+    #   pyav       - slower AV1, but wheel bundles its own ffmpeg so no system deps
+    #   auto       - try decord, then torchcodec, then pyav (good for mixed sources)
+    #
+    # Allocation (scheme B2): domain-level budgets with sqrt(episodes) inside each domain.
+    #   Human (30%):        egodex
+    #   G1-class (50%):     gr00t_sim_gr1, robocoin_g1_class, gr00t_teleop_gr1_robot,
+    #                       humanoid_everyday, unifolm_wbt, psi_real, psi_simple
+    #   Other robots (20%): robocoin_other (R1_Lite + RMC-AIDA-L)
+
+    # Global default backend for any source that doesn't set `video_backend`.
+    video_backend: auto
+
+    sources:
+      # --- Human domain (30%) ---
+      - type: egodex
+        root: /data/nas_ray/project/rx/dataset/EgoDex_Lerobot
+        video_backend: decord     # H.264
+        weight: 0.300
+        name: egodex
+
+      # --- G1-class robot domain (50%) ---
+      - type: lerobot_multi
+        root: /data/nas_ray/project/rx/dataset/PhysicalAI-Robotics-GR00T-X-Embodiment-Sim
+        pattern: "gr1_*"
+        video_subdir: observation.images.ego_view
+        video_backend: decord     # H.264
+        weight: 0.255
+        name: gr00t_sim_gr1
+
+      - type: lerobot_multi_prefix
+        root: /data/nas_ray/project/rx/dataset/RoboCOIN
+        patterns:
+          - "G1edu-u3_*"          # H.264
+          - "Galbot_g1_*"         # AV1
+          - "leju_*"              # AV1
+        video_backend: torchcodec       # mixed codecs within this group
+        weight: 0.080
+        name: robocoin_g1_class
+
+      - type: lerobot
+        root: /data/nas_ray/project/rx/dataset/PhysicalAI-Robotics-GR00T-Teleop-GR1/GR1_robot
+        video_subdir: observation.images.ego_view_freq20
+        video_backend: decord     # H.264
+        weight: 0.071
+        name: gr00t_teleop_gr1_robot
+
+      - type: lerobot
+        root: /data/nas_ray/project/rx/dataset/humanoid-everyday
+        video_subdir: egocentric
+        video_backend: decord     # H.264
+        weight: 0.047
+        name: humanoid_everyday
+
+      - type: lerobot_v3_multi
+        root: /data/nas_ray/project/rx/dataset/UnifoLM_WBT_teli
+        pattern: "*"
+        video_key: observation.images.head_stereo_left
+        # AV1. Prefer torchcodec (no leak); pyav fallback leaks ~12 MB/step,
+        # unsuitable for long training runs.
+        video_backend: torchcodec
+        weight: 0.023
+        name: unifolm_wbt
+
+      - type: lerobot_multi
+        root: /data/nas_ray/project/rx/dataset/psi/real
+        pattern: "*"
+        video_subdir: egocentric
+        video_backend: decord     # H.264
+        weight: 0.013
+        name: psi_real
+
+      - type: lerobot_multi
+        root: /data/nas_ray/project/rx/dataset/psi/simple
+        pattern: "*"
+        video_subdir: egocentric
+        video_backend: decord     # H.264
+        weight: 0.011
+        name: psi_simple
+
+      # --- Other real robots domain (20%) ---
+      - type: lerobot_multi_prefix
+        root: /data/nas_ray/project/rx/dataset/RoboCOIN
+        patterns:
+          - "R1_Lite_*"           # AV1
+          - "RMC-AIDA-L_*"        # AV1
+        # AV1; see unifolm_wbt comment -- must be torchcodec, not pyav.
+        video_backend: torchcodec
+        weight: 0.200
+        name: robocoin_other
+
+
+trainer:
+  epochs: 100
+  max_train_steps: 100000
+  num_warmup_steps: 2000
+  save_interval: 5000
+  eval_interval: 1000000
+  learning_rate:
+    base: 1e-05
+    backbone_interface: 1.0e-05
+  lr_scheduler_type: cosine_with_min_lr
+  scheduler_specific_kwargs:
+    min_lr: 5.0e-07
+  freeze_modules: ''
+  max_grad_norm: 1.0
+  warmup_ratio: 0.1
+  weight_decay: 0.0
+  logging_frequency: 10
+  gradient_clipping: 1.0
+  gradient_accumulation_steps: 1
+
+  loss_scale:
+    future_video: 1.0
+
+  optimizer:
+    name: AdamW
+    betas: [0.9, 0.95]
+    eps: 1.0e-08
+    weight_decay: 1.0e-08
+
+  is_resume: false
+  resume_epoch: null
+  resume_step: null
+  enable_gradient_checkpointing: true
+  enable_mixed_precision_training: true

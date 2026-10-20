@@ -1,0 +1,431 @@
+{
+  "checkpoint": "ckpts_g1_dex3_head_ttt/motionttt_stage1_ditb_20261009_191406/checkpoints/steps_5000_pytorch_model.pt",
+  "torch": "2.7.0+cu128",
+  "indices": {
+    "datasets": 67,
+    "all_spans_equal": true,
+    "cases": [
+      {
+        "k": 4,
+        "windows": 697646,
+        "spans": 9590,
+        "equal": true
+      },
+      {
+        "k": 8,
+        "windows": 659775,
+        "spans": 9179,
+        "equal": true
+      },
+      {
+        "k": 16,
+        "windows": 587649,
+        "spans": 8864,
+        "equal": true
+      },
+      {
+        "k": 32,
+        "windows": 451799,
+        "spans": 7809,
+        "equal": true
+      },
+      {
+        "k": 64,
+        "windows": 248540,
+        "spans": 4879,
+        "equal": true
+      },
+      {
+        "k": 128,
+        "windows": 71386,
+        "spans": 1383,
+        "equal": true
+      },
+      {
+        "k": 256,
+        "windows": 8905,
+        "spans": 103,
+        "equal": true
+      }
+    ]
+  },
+  "future_frame_loading": [
+    {
+      "source": "G1-WBT",
+      "first_frame_equal": true,
+      "labels_equal": true,
+      "short_frames": 1,
+      "full_frames": 9
+    },
+    {
+      "source": "HIW-500",
+      "first_frame_equal": true,
+      "labels_equal": true,
+      "short_frames": 1,
+      "full_frames": 9
+    },
+    {
+      "source": "OpenTeleVision",
+      "first_frame_equal": true,
+      "labels_equal": true,
+      "short_frames": 1,
+      "full_frames": 9
+    },
+    {
+      "source": "Psi-Zero-Real",
+      "first_frame_equal": true,
+      "labels_equal": true,
+      "short_frames": 1,
+      "full_frames": 9
+    },
+    {
+      "source": "TWIST2_official",
+      "first_frame_equal": true,
+      "labels_equal": true,
+      "short_frames": 1,
+      "full_frames": 9
+    },
+    {
+      "source": "WB-WAM-Self-Collected",
+      "first_frame_equal": true,
+      "labels_equal": true,
+      "short_frames": 1,
+      "full_frames": 9
+    },
+    {
+      "source": "omega-HOME",
+      "first_frame_equal": true,
+      "labels_equal": true,
+      "short_frames": 1,
+      "full_frames": 9
+    },
+    {
+      "source": "simple-24-v20",
+      "first_frame_equal": true,
+      "labels_equal": true,
+      "short_frames": 1,
+      "full_frames": 9
+    }
+  ],
+  "gpu_sample": {
+    "dataset": "/home/ruiyangz/motionwam/data/ttt_pretrain/OpenTeleVision/00-can-sorting",
+    "episode": 0,
+    "anchors": [
+      0,
+      30,
+      60,
+      90
+    ],
+    "B": 1,
+    "K": 4,
+    "image_shape": [
+      3,
+      224,
+      448
+    ]
+  },
+  "frozen_contract": {
+    "backbone_trainable_params": 0,
+    "action_trainable_params": 33091592,
+    "condition_videos_equal": true
+  },
+  "full_backbone_no_aux": {
+    "seconds_with_concurrent_training": 2.7685361364856362,
+    "hidden_shape": [
+      4,
+      1176,
+      2048
+    ],
+    "block_calls": [
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1
+    ],
+    "future_loss": null,
+    "future_loss_requires_grad": null
+  },
+  "early_exit_no_aux": {
+    "seconds_with_concurrent_training": 1.8669417295604944,
+    "hidden_shape": [
+      4,
+      1176,
+      2048
+    ],
+    "block_calls": [
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    "future_loss": null,
+    "future_loss_requires_grad": null
+  },
+  "full_backbone_with_aux": {
+    "seconds_with_concurrent_training": 4.748610760085285,
+    "hidden_shape": [
+      4,
+      1176,
+      2048
+    ],
+    "block_calls": [
+      2,
+      2,
+      2,
+      2,
+      2,
+      2,
+      2,
+      2,
+      2,
+      2,
+      2,
+      2,
+      2,
+      2,
+      2,
+      2,
+      2,
+      2,
+      2,
+      2,
+      2,
+      2,
+      2,
+      2,
+      2,
+      2,
+      2,
+      2
+    ],
+    "future_loss": 0.4781950116157532,
+    "future_loss_requires_grad": false
+  },
+  "early_exit_current_frame_only": {
+    "seconds_with_concurrent_training": 2.044654062949121,
+    "hidden_shape": [
+      4,
+      1176,
+      2048
+    ],
+    "block_calls": [
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    "future_loss": null,
+    "future_loss_requires_grad": null
+  },
+  "hidden_comparisons": {
+    "early_vs_full": {
+      "exact_equal": true,
+      "max_abs_error": 0.0
+    },
+    "aux_vs_no_aux": {
+      "exact_equal": true,
+      "max_abs_error": 0.0
+    },
+    "short_vs_full_frames": {
+      "exact_equal": true,
+      "max_abs_error": 0.0
+    },
+    "early_exit_rng_equal": true,
+    "short_frames_rng_equal": true,
+    "aux_rng_equal": false
+  },
+  "action_gradients_in_progress": {
+    "baseline": {
+      "action_loss": 0.16500000655651093,
+      "total_loss": 0.16500000655651093,
+      "body_loss": 0.0949999988079071,
+      "head_loss": 1.0800000429153442,
+      "gradient_tensors": 73
+    },
+    "comparisons": {
+      "baseline_repeat": {
+        "action_loss": 0.16500000655651093,
+        "total_loss": 0.16500000655651093,
+        "body_loss": 0.0949999988079071,
+        "head_loss": 1.0800000429153442,
+        "gradient_tensors": 73,
+        "gradient_max_abs_error": 0.0,
+        "all_gradients_exact_equal": true
+      },
+      "early_exit": {
+        "action_loss": 0.16500000655651093,
+        "total_loss": 0.16500000655651093,
+        "body_loss": 0.0949999988079071,
+        "head_loss": 1.0800000429153442,
+        "gradient_tensors": 73,
+        "gradient_max_abs_error": 0.0,
+        "all_gradients_exact_equal": true
+      },
+      "auxiliary_enabled_matched_action_rng": {
+        "action_loss": 0.16500000655651093,
+        "total_loss": 0.6431950330734253,
+        "body_loss": 0.0949999988079071,
+        "head_loss": 1.0800000429153442,
+        "gradient_tensors": 73,
+        "gradient_max_abs_error": 0.0,
+        "all_gradients_exact_equal": true
+      },
+      "current_frame_only": {
+        "action_loss": 0.16500000655651093,
+        "total_loss": 0.16500000655651093,
+        "body_loss": 0.0949999988079071,
+        "head_loss": 1.0800000429153442,
+        "gradient_tensors": 73,
+        "gradient_max_abs_error": 0.0,
+        "all_gradients_exact_equal": true
+      }
+    }
+  },
+  "action_gradients": {
+    "baseline": {
+      "action_loss": 0.16500000655651093,
+      "total_loss": 0.16500000655651093,
+      "body_loss": 0.0949999988079071,
+      "head_loss": 1.0800000429153442,
+      "gradient_tensors": 73
+    },
+    "matched_rng": {
+      "baseline_repeat": {
+        "action_loss": 0.16500000655651093,
+        "total_loss": 0.16500000655651093,
+        "body_loss": 0.0949999988079071,
+        "head_loss": 1.0800000429153442,
+        "gradient_tensors": 73,
+        "gradient_max_abs_error": 0.0,
+        "all_gradients_exact_equal": true
+      },
+      "early_exit": {
+        "action_loss": 0.16500000655651093,
+        "total_loss": 0.16500000655651093,
+        "body_loss": 0.0949999988079071,
+        "head_loss": 1.0800000429153442,
+        "gradient_tensors": 73,
+        "gradient_max_abs_error": 0.0,
+        "all_gradients_exact_equal": true
+      },
+      "auxiliary_enabled_matched_action_rng": {
+        "action_loss": 0.16500000655651093,
+        "total_loss": 0.6431950330734253,
+        "body_loss": 0.0949999988079071,
+        "head_loss": 1.0800000429153442,
+        "gradient_tensors": 73,
+        "gradient_max_abs_error": 0.0,
+        "all_gradients_exact_equal": true
+      },
+      "current_frame_only": {
+        "action_loss": 0.16500000655651093,
+        "total_loss": 0.16500000655651093,
+        "body_loss": 0.0949999988079071,
+        "head_loss": 1.0800000429153442,
+        "gradient_tensors": 73,
+        "gradient_max_abs_error": 0.0,
+        "all_gradients_exact_equal": true
+      }
+    },
+    "auxiliary_enabled_natural_rng": {
+      "action_loss": 0.1778571456670761,
+      "total_loss": 0.6560521721839905,
+      "body_loss": 0.10076922923326492,
+      "head_loss": 1.1749999523162842,
+      "gradient_tensors": 73,
+      "gradient_max_abs_error": 0.107666015625
+    }
+  },
+  "gpu_memory": {
+    "max_allocated_gib": 10.171377658843994,
+    "max_reserved_gib": 12.298828125,
+    "memory_limit_fraction": 0.35
+  },
+  "completed": true,
+  "deterministic_algorithms": true,
+  "scope": "Single GPU, B=1, K=4, full-size trained model",
+  "compact_steps_data_check": {
+    "episodes_checked": 9655,
+    "robot_steps": 22129841,
+    "invalid_count": 0,
+    "invalid": [],
+    "scope": "All parquet footers and all task-index columns; verifies lengths and language-filter eligibility, not every page of all action/video data."
+  },
+  "regression_tests": {
+    "passed": 111,
+    "failed": 2,
+    "failure_reason": "Two existing tests require max_train_steps=22000 but current YAML sets 11000."
+  }
+}

@@ -1,0 +1,103 @@
+run_id: dit4dit_egodex_video_pretrain
+run_root_dir: results/Checkpoints
+seed: 42
+trackers: [jsonl, wandb]
+wandb_entity: your_wandb_entity
+wandb_project: DiT4DiT
+is_debug: false
+
+framework:
+  name: DiT4DiT
+  cosmos25:
+    training: video                     # <<< video-only pretraining mode
+    future_num_inference_steps: 2
+    future_loss_type: flow_matching
+    extract_layer: 17
+    base_model: /path/to/Cosmos-Predict2.5-2B
+    attn_implementation: flash_attention_2
+    vl_hidden_dim: 2048                 # unused in video-only mode but kept for future stage-2 reuse
+    flow_matching:
+      time_distribution: logit_normal   # logit_normal | uniform
+      high_sigma_ratio: 0.05            # fraction of samples forced to high noise
+      high_sigma_min: 0.98              # minimum t for high-sigma samples
+    conditional_frame_timestep: 0.0001
+
+  # action_model is unused when training=="video"; kept only so any code reading
+  # config.framework.action_model doesn't KeyError. Values are placeholders.
+  action_model:
+    action_model_type: DiT-B
+    hidden_size: 2560
+    add_pos_embed: True
+    max_seq_len: 1024
+    action_dim: 32
+    state_dim: 64
+    future_action_window_size: 15
+    action_horizon: 16
+    past_action_window_size: 0
+    repeated_diffusion_steps: 8
+    noise_beta_alpha: 1.5
+    noise_beta_beta: 1.0
+    noise_s: 0.999
+    num_timestep_buckets: 1000
+    num_inference_timesteps: 4
+    num_target_vision_tokens: 32
+    diffusion_model_cfg:
+      cross_attention_dim: 2048
+      dropout: 0.2
+      final_dropout: true
+      interleave_self_attention: true
+      norm_type: "ada_norm"
+      num_layers: 16
+      output_dim: 2560
+      positional_embeddings: null
+
+
+datasets:
+
+  vla_data:
+    dataset_py: egodex
+    data_root_dir: /data/nas_ray/project/rx/dataset/EgoDex_Lerobot
+    per_device_batch_size: 4
+    image_size: [224, 224]
+    # 49 raw frames (span 48 frames = 1.60s @ 30fps, aligned with action_horizon=50),
+    # ratio=6 -> sampled offsets [0,6,12,18,24,30,36,42,48] = 9 frames (1 cond + 8 future).
+    video_delta_indices: [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48]
+    action_video_freq_ratio: 3
+    samples_per_episode: 1
+    num_workers: 4
+
+
+trainer:
+  epochs: 100
+  max_train_steps: 100000
+  num_warmup_steps: 2000
+  save_interval: 5000
+  eval_interval: 1000000   # effectively disabled (video-only has no action MSE to report)
+  learning_rate:
+    base: 1e-05
+    backbone_interface: 1.0e-05
+  lr_scheduler_type: cosine_with_min_lr
+  scheduler_specific_kwargs:
+    min_lr: 5.0e-07
+  freeze_modules: ''
+  max_grad_norm: 1.0
+  warmup_ratio: 0.1
+  weight_decay: 0.0
+  logging_frequency: 10
+  gradient_clipping: 1.0
+  gradient_accumulation_steps: 1
+
+  loss_scale:
+    future_video: 1.0
+
+  optimizer:
+    name: AdamW
+    betas: [0.9, 0.95]
+    eps: 1.0e-08
+    weight_decay: 1.0e-08
+
+  is_resume: false
+  resume_epoch: null
+  resume_step: null
+  enable_gradient_checkpointing: true
+  enable_mixed_precision_training: true

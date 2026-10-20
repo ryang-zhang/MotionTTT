@@ -1,0 +1,34 @@
+{
+    "state": {
+        "left_hand": {"start": 0, "end": 7},
+        "right_hand": {"start": 7, "end": 14},
+        "left_arm": {"start": 14, "end": 21},
+        "right_arm": {"start": 21, "end": 28},
+        "rpy": {"start": 28, "end": 31},
+        "height": {"start": 31, "end": 32},
+        "head": {"start": 32, "end": 34}
+    },
+    "action": {
+        "left_hand": {"start": 0, "end": 7},
+        "right_hand": {"start": 7, "end": 14},
+        "left_arm": {"start": 14, "end": 21},
+        "right_arm": {"start": 21, "end": 28},
+        "rpy": {"start": 28, "end": 31},
+        "height": {"start": 31, "end": 32},
+        "torso_vx": {"start": 32, "end": 33},
+        "torso_vy": {"start": 33, "end": 34},
+        "torso_vyaw": {"start": 34, "end": 35},
+        "target_yaw": {"start": 35, "end": 36},
+        "head": {"start": 36, "end": 38}
+    },
+    "video": {
+        "rs_view": {
+            "original_key": "observation.images.egocentric"
+        }
+    },
+    "annotation": {
+        "human.task_description": {
+            "original_key": "task_index"
+        }
+    }
+}

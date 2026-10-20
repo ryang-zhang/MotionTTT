@@ -1,0 +1,134 @@
+run_id: motionttt_g1_dex3_head_k16
+run_root_dir: results/Checkpoints_g1_dex3_head_ttt
+seed: 42
+trackers: [jsonl, wandb]
+wandb_entity: offline
+wandb_project: MotionTTT_g1_dex3_head
+is_debug: false
+
+framework:
+  name: DiT4DiT
+  cosmos25:
+    future_num_inference_steps: 1
+    future_loss_type: flow_matching
+    extract_layer: 17
+    base_model: /path/to/Cosmos-Predict2.5-2B
+    attn_implementation: flash_attention_2
+    # Offline sharded prompt cache. The launcher supplies the concrete path.
+    prompt_embeds_path: null
+    expected_prompt: null
+    prompt_cache_lru_size: 4
+    # Cache the frozen 100352 -> 1024 cross-attention projection on each GPU.
+    # The dataset has 239 prompts, so this holds every projected prompt after warmup.
+    cache_projected_prompt_embeds: true
+    projected_prompt_cache_size: 256
+    offload_text_encoder_after_load: true
+    vl_hidden_dim: 2048
+    training: joint
+    # Stage-1 trains only Action-DiT TTT/register tokens. Do not compute the
+    # frozen future-video auxiliary objective, and stop Cosmos after block 17.
+    compute_future_video_loss: false
+    early_exit_after_extract: true
+    flow_matching:
+      time_distribution: uniform
+      high_sigma_ratio: null
+      high_sigma_min: null
+    conditional_frame_timestep: 0.0001
+
+  action_model:
+    action_model_type: DiT-B
+    # DiT-B block width is 12 * 64 = 768. hidden_size below belongs to
+    # the state/action projection MLP and is not the Action DiT width.
+    hidden_size: 2560
+    num_register_tokens: 16
+    add_pos_embed: true
+    max_seq_len: 1024
+    action_dim: 38
+    state_dim: 68
+    future_action_window_size: 49
+    action_horizon: 50
+    past_action_window_size: 0
+    repeated_diffusion_steps: 1
+    noise_beta_alpha: 1.5
+    noise_beta_beta: 1.0
+    noise_s: 0.999
+    num_timestep_buckets: 1000
+    num_inference_timesteps: 4
+    num_target_vision_tokens: 32
+    diffusion_model_cfg:
+      cross_attention_dim: 2048
+      dropout: 0.2
+      final_dropout: true
+      interleave_self_attention: true
+      norm_type: ada_norm
+      num_layers: 16
+      output_dim: 2560
+      positional_embeddings: null
+      ttt_enabled: true
+      ttt_memory_hidden_dim: 1536
+      ttt_base_inner_lr: 0.1
+      ttt_gate_init: 0.001
+      ttt_rope_theta: 10000.0
+
+datasets:
+  vla_data:
+    dataset_py: lerobot_datasets
+    data_root_dir: /path/to/dataset/root
+    data_mix: ttt_pretrain_g1_dex3_head
+    dataset_collection_rel: ttt_pretrain
+    include_state: true
+    action_type: joint_position
+    default_image_resolution: [3, 224, 448]
+    # Effective global batch = 4 per device * 8 processes * 2 accumulation = 64.
+    per_device_batch_size: 4
+    num_workers: 4
+    # K=16 overlapping action chunks: [0,50), [30,80), ..., [450,500).
+    sequence_length: 16
+    sequence_action_horizon: 50
+    sequence_anchor_stride: 30
+    # Sequence starts within each episode: 0, 110, 220, ... (full chunks only).
+    sequence_start_stride: 110
+    # Saved compact indices for K=4,8,16,32,64,128,256, relative to data_root_dir.
+    sequence_index_rel: ttt_pretrain_sequence_indices_anchor30_start110
+    # Null: shuffle all sequence windows without source balancing/replacement.
+    sequence_sampling_alpha: null
+    verify_sequence_video_paths: true
+    compact_all_steps: true
+    load_all_data_for_training: true
+    # Future frames are not labels in action-only TTT; decode only frame 0.
+    load_future_video_frames: false
+    obs: ["image_0"]
+    image_size: [224, 448]
+    delete_pause_frame: false
+    video_delta_indices: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    max_state_dim: 68
+    max_action_dim: 38
+    action_video_freq_ratio: 2
+
+trainer:
+  # One epoch of K=16 windows: ceil(163482 / (8 GPUs * 4 batch * 2 accumulation)).
+  max_train_steps: 2555
+  num_warmup_steps: 0
+  save_interval: 500
+  eval_interval: 200
+  learning_rate:
+    base: 2.0e-05
+    action_model: 2.0e-05
+  lr_scheduler_type: warmup_stable_decay
+  scheduler_specific_kwargs:
+    num_stable_steps: 2555
+    num_decay_steps: 0
+    # Keep the stable learning rate at the final scheduler step as well.
+    min_lr_ratio: 1.0
+  freeze_modules: ""
+  trainable_modules: action_model.register_tokens,action_model.model.transformer_blocks.*.ttt.*
+  repeated_diffusion_steps: 1
+  logging_frequency: 10
+  gradient_clipping: 1.0
+  gradient_accumulation_steps: 2
+  optimizer:
+    name: AdamW
+    betas: [0.9, 0.95]
+    eps: 1.0e-08
+    weight_decay: 1.0e-05
+  is_resume: false
