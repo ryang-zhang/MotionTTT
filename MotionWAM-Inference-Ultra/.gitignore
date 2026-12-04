@@ -1,0 +1,40 @@
+# Python caches
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+.venv*/
+venv/
+
+# Model weights, checkpoints, and large binary artifacts
+models/
+checkpoints/
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.bin
+*.onnx
+*.engine
+*.trt
+
+# Runtime logs & generated evaluation outputs
+outputs/
+logs/
+*.log
+*.png
+*.jpg
+*.mp4
+*.npz
+*.npy
+
+# Editor / OS junk
+.DS_Store
+.idea/
+.vscode/
+*.swp
