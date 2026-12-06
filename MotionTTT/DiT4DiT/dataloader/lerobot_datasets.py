@@ -193,6 +193,10 @@ def collate_fn(batch):
         "flat_examples": flat_examples,
         "batch_size": len(batch),
         "sequence_length": sequence_length,
+        "sequence_valid_mask": torch.as_tensor(
+            [sample.get("sequence_valid_mask", [True] * sequence_length) for sample in batch],
+            dtype=torch.bool,
+        ),
         "anchor_indices": torch.as_tensor(
             [sample["anchor_indices"] for sample in batch], dtype=torch.long
         ),
@@ -205,7 +209,52 @@ def collate_fn(batch):
         "start_indices": torch.as_tensor(
             [sample["start_index"] for sample in batch], dtype=torch.long
         ),
+        "head_offsets": torch.as_tensor(
+            [sample["head_offset"] for sample in batch], dtype=torch.long
+        ),
+        "anchor_strides": torch.as_tensor(
+            [sample["anchor_stride"] for sample in batch], dtype=torch.long
+        ),
+        "template_indices": torch.as_tensor(
+            [sample["template_index"] for sample in batch], dtype=torch.long
+        ),
+        "window_kinds": [sample["window_kind"] for sample in batch],
+        "is_tail": torch.as_tensor(
+            [sample["is_tail"] for sample in batch], dtype=torch.bool
+        ),
     }
+
+
+def _resolve_video_backend(data_cfg, data_name: str, robot_type: str) -> str:
+    """Resolve a per-source override before the per-embodiment default.
+
+    Collections can contain mixed codecs that share one robot type. In that
+    case the first path component below ``dataset_collection_rel`` identifies
+    the source whose decoder is required.
+    """
+
+    if not data_cfg:
+        return "decord"
+    video_backend = str(data_cfg.get("video_backend", "decord"))
+
+    per_type = data_cfg.get("video_backend_per_robot_type", None)
+    if per_type is not None and robot_type in per_type:
+        video_backend = str(per_type[robot_type])
+
+    per_source = data_cfg.get("video_backend_per_collection_source", None)
+    collection_rel = data_cfg.get("dataset_collection_rel", None)
+    if (
+        per_source is not None
+        and collection_rel not in (None, "", "null")
+    ):
+        collection_path = Path(str(collection_rel))
+        data_path = Path(data_name)
+        if data_path.is_relative_to(collection_path):
+            relative = data_path.relative_to(collection_path)
+            if relative.parts and relative.parts[0] in per_source:
+                video_backend = str(per_source[relative.parts[0]])
+    return video_backend
+
 
 def make_LeRobotSingleDataset(
     data_root_dir: Path | str,
@@ -234,17 +283,7 @@ def make_LeRobotSingleDataset(
     else:
         embodiment_tag = ROBOT_TYPE_TO_EMBODIMENT_TAG[robot_type]
     
-    # Per-robot-type backend override: yaml may set
-    #   datasets.vla_data.video_backend_per_robot_type:
-    #     g1_unifolm: torchvision_av     # AV1 sources need a non-decord backend
-    # Falls back to the global `video_backend` (default "decord") if the
-    # robot_type isn't listed.
-    global_backend = data_cfg.get("video_backend", "decord") if data_cfg else "decord"
-    per_type = data_cfg.get("video_backend_per_robot_type", None) if data_cfg else None
-    if per_type is not None and robot_type in per_type:
-        video_backend = str(per_type[robot_type])
-    else:
-        video_backend = global_backend
+    video_backend = _resolve_video_backend(data_cfg, data_name, robot_type)
 
     dataset = LeRobotSingleDataset(
         dataset_path=dataset_path,
@@ -309,18 +348,28 @@ def get_vla_dataset(
     if sequence_length > 1:
         # The anchor stride is independent of the supervised action horizon;
         # stride < horizon intentionally creates overlapping action chunks.
+        anchor_strides = data_cfg.get("sequence_anchor_strides")
+        head_offsets = data_cfg.get("sequence_head_offsets")
         return LeRobotSequenceDataset(
             mixture_dataset,
             sequence_length=sequence_length,
             action_horizon=int(data_cfg.get("sequence_action_horizon", 50)),
             verify_video_paths=bool(data_cfg.get("verify_sequence_video_paths", True)),
-            anchor_stride=int(
-                data_cfg.get(
-                    "sequence_anchor_stride",
-                    data_cfg.get("sequence_action_horizon", 50),
+            anchor_stride=(
+                None
+                if anchor_strides is not None
+                else int(
+                    data_cfg.get(
+                        "sequence_anchor_stride",
+                        data_cfg.get("sequence_action_horizon", 50),
+                    )
                 )
             ),
             start_stride=int(data_cfg.get("sequence_start_stride", 1)),
+            head_offsets=head_offsets,
+            anchor_strides=anchor_strides,
             index_path=sequence_index_path(data_cfg, sequence_length),
+            short_trajectory_tasks=data_cfg.get("sequence_short_trajectory_tasks"),
+            extra_tail_starts_by_task=data_cfg.get("sequence_extra_tail_starts_by_task"),
         )
     return mixture_dataset

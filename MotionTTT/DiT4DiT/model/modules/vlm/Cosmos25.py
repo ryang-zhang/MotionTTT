@@ -24,6 +24,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from DiT4DiT.model.modules.vlm.prompt_cache import cached_prompt_batch
+from DiT4DiT.model.masked_losses import complete_latent_mask, valid_element_mean
 
 
 def _exists(v) -> bool:
@@ -88,6 +89,8 @@ class Cosmos25FeatureExtractor(nn.Module):
         early_exit_after_extract: bool = False,
         load_text_encoder: bool = True,
         feature_forward_no_grad: bool = True,
+        compile_frozen_backbone: bool = False,
+        vae_encode_batch_size: int = 32,
     ):
         super().__init__()
         self.config = config
@@ -105,8 +108,15 @@ class Cosmos25FeatureExtractor(nn.Module):
         self.projected_prompt_cache_size = int(projected_prompt_cache_size)
         self.early_exit_after_extract = bool(early_exit_after_extract)
         self.feature_forward_no_grad = bool(feature_forward_no_grad)
+        self.compile_frozen_backbone = bool(compile_frozen_backbone)
+        self.vae_encode_batch_size = int(vae_encode_batch_size)
         if self.projected_prompt_cache_size <= 0:
             raise ValueError("projected_prompt_cache_size must be positive")
+        if self.vae_encode_batch_size <= 0:
+            raise ValueError("vae_encode_batch_size must be positive")
+        self._compiled_early_exit_fn = None
+        self._compiled_early_exit_layer = None
+        self._compiled_vae_single_frame_fn = None
 
         if safety_checker is None:
             safety_checker = _DefaultDummySafetyChecker()
@@ -258,8 +268,213 @@ class Cosmos25FeatureExtractor(nn.Module):
             return batch_values[prompts[0]].expand(len(prompts), -1, -1)
         return torch.cat([batch_values[prompt] for prompt in prompts], dim=0)
 
+    def _can_use_direct_early_exit(self) -> bool:
+        """Return True when the Cosmos transformer supports direct prefix execution."""
+        tr = getattr(self, "transformer", None)
+        if tr is None:
+            return False
+        required = ("patch_embed", "rope", "time_embed", "transformer_blocks", "config")
+        if not all(hasattr(tr, attr) for attr in required):
+            return False
+        cfg = tr.config
+        if not hasattr(cfg, "patch_size") or not hasattr(cfg, "concat_padding_mask"):
+            return False
+        blocks = tr.transformer_blocks
+        return isinstance(blocks, (list, nn.ModuleList)) and 0 <= self.extract_layer < len(blocks)
+
+    def _forward_cosmos_early_exit_raw(
+        self,
+        hidden_states: torch.Tensor,
+        condition_mask: Optional[torch.Tensor],
+        timestep: torch.Tensor,
+        encoder_hidden_states: torch.Tensor,
+        padding_mask: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        """Run CosmosTransformer3DModel up through `extract_layer` without exception control flow."""
+        tr = self.transformer
+        batch_size, _, num_frames, height, width = hidden_states.shape
+
+        if condition_mask is not None:
+            hidden_states = torch.cat([hidden_states, condition_mask], dim=1)
+
+        if tr.config.concat_padding_mask:
+            pm = F.interpolate(padding_mask, size=(height, width), mode="nearest")
+            hidden_states = torch.cat(
+                [hidden_states, pm.unsqueeze(2).expand(batch_size, -1, num_frames, -1, -1)],
+                dim=1,
+            )
+
+        image_rotary_emb = tr.rope(hidden_states, fps=None)
+        extra_pos_emb = (
+            tr.learnable_pos_embed(hidden_states)
+            if getattr(tr.config, "extra_pos_embed_type", None)
+            else None
+        )
+
+        p_t, p_h, p_w = tr.config.patch_size
+        post_patch_num_frames = num_frames // p_t
+        post_patch_height = height // p_h
+        post_patch_width = width // p_w
+
+        hidden_states = tr.patch_embed(hidden_states)
+        hidden_states = hidden_states.flatten(1, 3)
+
+        if timestep.ndim == 1:
+            temb, embedded_timestep = tr.time_embed(hidden_states, timestep)
+        elif timestep.ndim == 5:
+            temb, embedded_timestep = tr.time_embed(hidden_states, timestep.flatten())
+            temb = (
+                temb.view(batch_size, post_patch_num_frames, 1, 1, -1)
+                .expand(-1, -1, post_patch_height, post_patch_width, -1)
+                .flatten(1, 3)
+            )
+            embedded_timestep = (
+                embedded_timestep.view(batch_size, post_patch_num_frames, 1, 1, -1)
+                .expand(-1, -1, post_patch_height, post_patch_width, -1)
+                .flatten(1, 3)
+            )
+        else:
+            raise ValueError(f"Unsupported timestep ndim={timestep.ndim}")
+
+        if getattr(tr.config, "use_crossattn_projection", False):
+            encoder_hidden_states = tr.crossattn_proj(encoder_hidden_states)
+
+        for block in tr.transformer_blocks[: self.extract_layer + 1]:
+            hidden_states = block(
+                hidden_states=hidden_states,
+                encoder_hidden_states=encoder_hidden_states,
+                embedded_timestep=embedded_timestep,
+                temb=temb,
+                image_rotary_emb=image_rotary_emb,
+                extra_pos_emb=extra_pos_emb,
+                attention_mask=None,
+            )
+
+        return hidden_states
+
+    def _get_early_exit_fn(self, *, use_compile: bool):
+        if not use_compile:
+            return self._forward_cosmos_early_exit_raw
+        # Remove the Python early-exit hook before compiling so Inductor traces
+        # a single uninterrupted graph across blocks 0..extract_layer.
+        hook_handle = getattr(self, "_hook_handle", None)
+        if _exists(hook_handle):
+            hook_handle.remove()
+            self._hook_handle = None
+        if (
+            getattr(self, "_compiled_early_exit_fn", None) is None
+            or getattr(self, "_compiled_early_exit_layer", None) != self.extract_layer
+        ):
+            self._compiled_early_exit_fn = torch.compile(
+                self._forward_cosmos_early_exit_raw, mode="default"
+            )
+            self._compiled_early_exit_layer = self.extract_layer
+        return self._compiled_early_exit_fn
+
+    def _feature_transformer_early_exit(
+        self,
+        *,
+        detach: bool,
+        hidden_states: torch.Tensor,
+        condition_mask: Optional[torch.Tensor],
+        timestep: torch.Tensor,
+        encoder_hidden_states: torch.Tensor,
+        padding_mask: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        """Run the frozen Cosmos prefix directly, optionally via `torch.compile`."""
+        no_grad = detach and (
+            getattr(self, "feature_forward_no_grad", True)
+            or self.early_exit_after_extract
+        )
+        device_type = hidden_states.device.type
+        grad_enabled = torch.is_grad_enabled() and not no_grad
+        use_compile = (
+            bool(getattr(self, "compile_frozen_backbone", False))
+            and not grad_enabled
+            and device_type == "cuda"
+        )
+        fn = self._get_early_exit_fn(use_compile=use_compile)
+        with torch.set_grad_enabled(grad_enabled):
+            with torch.autocast(
+                device_type=device_type,
+                dtype=torch.get_autocast_dtype(device_type),
+                enabled=torch.is_autocast_enabled(device_type),
+                cache_enabled=False if no_grad else torch.is_autocast_cache_enabled(),
+            ):
+                return fn(
+                    hidden_states,
+                    condition_mask,
+                    timestep,
+                    encoder_hidden_states,
+                    padding_mask,
+                )
+
+    def _is_causal_wan_vae(self) -> bool:
+        vae = getattr(self, "vae", None)
+        return (
+            vae is not None
+            and type(vae).__name__ == "AutoencoderKLWan"
+            and hasattr(vae, "encoder")
+            and hasattr(vae, "quant_conv")
+        )
+
+    def _install_wan_single_frame_conv2d_fast_path(self) -> None:
+        """Dispatch guarded T=1 WanCausalConv3d layers to algebraically exact F.conv2d."""
+        if getattr(self, "_wan_conv2d_fast_path_installed", False):
+            return
+        import types
+        for root_mod in (self.vae.encoder, self.vae.quant_conv):
+            for mod in root_mod.modules():
+                if type(mod).__name__ != "WanCausalConv3d":
+                    continue
+                if getattr(mod, "_orig_wan_forward", None) is not None:
+                    continue
+                orig_fwd = mod.forward
+                mod._orig_wan_forward = orig_fwd
+
+                def _fast_forward(m, x, cache_x=None):
+                    if (
+                        cache_x is None
+                        and x.ndim == 5
+                        and x.shape[2] == 1
+                        and m.stride[0] == 1
+                        and m._padding[4] == m.kernel_size[0] - 1
+                        and m._padding[5] == 0
+                    ):
+                        pad_hw = (m._padding[2], m._padding[0])
+                        out2d = F.conv2d(
+                            x.squeeze(2),
+                            m.weight[:, :, -1],
+                            m.bias,
+                            stride=m.stride[1:],
+                            padding=pad_hw,
+                            dilation=m.dilation[1:],
+                            groups=m.groups,
+                        )
+                        return out2d.unsqueeze(2)
+                    return m._orig_wan_forward(x, cache_x=cache_x)
+
+                mod.forward = types.MethodType(_fast_forward, mod)
+        self._wan_conv2d_fast_path_installed = True
+
+    def _encode_wan_single_frame_moments(self, x: torch.Tensor) -> torch.Tensor:
+        """Pure-functional single-frame Wan VAE encode (no cache clones or list mutations)."""
+        self._install_wan_single_frame_conv2d_fast_path()
+        return self.vae.quant_conv(self.vae.encoder(x, feat_cache=None))
+
+    def _get_wan_single_frame_fn(self, *, use_compile: bool):
+        if not use_compile:
+            return self._encode_wan_single_frame_moments
+        if getattr(self, "_compiled_vae_single_frame_fn", None) is None:
+            self._compiled_vae_single_frame_fn = torch.compile(
+                self._encode_wan_single_frame_moments, mode="default"
+            )
+        return self._compiled_vae_single_frame_fn
+
     def _feature_transformer_forward(self, *, detach: bool, need_generate: bool, **inputs):
         """Disable gradients only for the detached action-conditioning call."""
+        if getattr(self, "_hook_handle", None) is None:
+            self._register_hook()
         no_grad = detach and not need_generate and (
             getattr(self, "feature_forward_no_grad", True)
             or self.early_exit_after_extract
@@ -424,43 +639,96 @@ class Cosmos25FeatureExtractor(nn.Module):
             # preprocess_video expects (B,T,C,H,W) and returns (B,C,T,H,W)
             video_bcthw = self.video_processor.preprocess_video(video_t, height=height, width=width)
 
-        # Pad video in pixel space to num_frames_out BEFORE VAE encode
-        # This matches the official Cosmos pipeline behavior
+        # Pad video in pixel space before VAE encode.
+        # For the strictly causal AutoencoderKLWan, latent frames beyond the
+        # conditioning prefix are multiplied by cond_mask=0 and discarded, so
+        # encoding trailing zero-padded pixel frames does pure wasted work.
         temporal_factor = int(self.vae_scale_factor_temporal) if _exists(self.vae_scale_factor_temporal) else 1
         temporal_factor = max(1, temporal_factor)
         T_in_pix = int(video_bcthw.shape[2])
+        is_causal_wan = self._is_causal_wan_vae()
 
-        if T_in_pix < num_frames_out:
-            # Pad with zeros in pixel space (matching official implementation)
-            n_pad = num_frames_out - T_in_pix
+        if is_causal_wan and T_in_pix < num_frames_out:
+            if T_in_pix == 1:
+                target_pix_frames = 1
+            else:
+                # Pad only to the end of the last conditioning temporal chunk.
+                cond_chunks = (T_in_pix - 1 + temporal_factor - 1) // temporal_factor
+                target_pix_frames = min(int(num_frames_out), 1 + temporal_factor * cond_chunks)
+        else:
+            target_pix_frames = max(T_in_pix, int(num_frames_out))
+
+        if T_in_pix < target_pix_frames:
+            n_pad = target_pix_frames - T_in_pix
             zero_pad = torch.zeros(
                 (video_bcthw.shape[0], video_bcthw.shape[1], n_pad, video_bcthw.shape[3], video_bcthw.shape[4]),
                 device=video_bcthw.device,
                 dtype=video_bcthw.dtype,
             )
-            video_bcthw_padded = torch.cat([video_bcthw, zero_pad], dim=2)
-            # video_bcthw_padded = video_bcthw.repeat(1, 1, num_frames_out, 1, 1)
+            video_to_encode = torch.cat([video_bcthw, zero_pad], dim=2)
         else:
-            video_bcthw_padded = video_bcthw
+            video_to_encode = video_bcthw
 
-        # Encode the padded video
-        if isinstance(generator, list):
-            cond_latents_list = [
-                self.vae.encode(video_bcthw_padded[i].unsqueeze(0)).latent_dist.sample(generator=generator[i])
-                for i in range(batch_size)
-            ]
+        # Encode conditioning frames in bounded-memory batches instead of B=1 loops.
+        vae_batch_size = max(1, int(getattr(self, "vae_encode_batch_size", 32)))
+        use_single_frame_fastpath = (
+            is_causal_wan
+            and int(video_to_encode.shape[2]) == 1
+            and getattr(getattr(self.vae, "config", None), "patch_size", None) is None
+            and not bool(getattr(self.vae, "use_tiling", False))
+        )
+        cond_latents_list = []
+        if use_single_frame_fastpath:
+            from diffusers.models.autoencoders.vae import DiagonalGaussianDistribution
+
+            use_compile = (
+                bool(getattr(self, "compile_frozen_backbone", False))
+                and not torch.is_grad_enabled()
+                and video_to_encode.is_cuda
+            )
+            encode_fn = self._get_wan_single_frame_fn(use_compile=use_compile)
+            for start in range(0, batch_size, vae_batch_size):
+                end = min(start + vae_batch_size, batch_size)
+                moments = encode_fn(video_to_encode[start:end])
+                if isinstance(generator, list):
+                    for offset in range(end - start):
+                        dist = DiagonalGaussianDistribution(moments[offset : offset + 1])
+                        cond_latents_list.append(dist.sample(generator=generator[start + offset]))
+                else:
+                    dist = DiagonalGaussianDistribution(moments)
+                    cond_latents_list.append(dist.sample(generator=generator))
         else:
-            cond_latents_list = [
-                self.vae.encode(vid.unsqueeze(0)).latent_dist.sample(generator=generator) for vid in video_bcthw_padded
-            ]
+            for start in range(0, batch_size, vae_batch_size):
+                end = min(start + vae_batch_size, batch_size)
+                if isinstance(generator, list):
+                    for idx in range(start, end):
+                        cond_latents_list.append(
+                            self.vae.encode(video_to_encode[idx : idx + 1]).latent_dist.sample(
+                                generator=generator[idx]
+                            )
+                        )
+                else:
+                    cond_latents_list.append(
+                        self.vae.encode(video_to_encode[start:end]).latent_dist.sample(
+                            generator=generator
+                        )
+                    )
 
-        cond_latents = torch.cat(cond_latents_list, dim=0).to(dtype)
+        cond_latents = (
+            cond_latents_list[0].to(dtype)
+            if len(cond_latents_list) == 1
+            else torch.cat(cond_latents_list, dim=0).to(dtype)
+        )
 
         if self.latents_mean is None or self.latents_std is None:
             raise ValueError("VAE configuration must define both `latents_mean` and `latents_std`.")
 
         latents_mean = self.latents_mean.to(device=device, dtype=dtype)
         latents_std = self.latents_std.to(device=device, dtype=dtype)
+        if latents_mean.ndim == 5 and latents_mean.shape[2] > cond_latents.shape[2]:
+            latents_mean = latents_mean[:, :, : cond_latents.shape[2]]
+        if latents_std.ndim == 5 and latents_std.shape[2] > cond_latents.shape[2]:
+            latents_std = latents_std[:, :, : cond_latents.shape[2]]
         cond_latents = (cond_latents - latents_mean) / latents_std
 
         # Compute output latent shape
@@ -610,11 +878,59 @@ class Cosmos25FeatureExtractor(nn.Module):
         if not isinstance(videos, torch.Tensor) or videos.ndim != 5:
             raise ValueError("`videos` must be a 5D torch.Tensor")
 
+        if videos.dtype == torch.uint8:
+            # Fast uint8 path: already transferred or ready for GPU bf16 normalization [-1, 1]
+            if videos.shape[-1] == 3 and videos.shape[2] == height and videos.shape[3] == width:
+                # (B, T, H, W, 3) -> (B, 3, T, H, W)
+                return videos.permute(0, 4, 1, 2, 3).contiguous()
+            if videos.shape[1] == 3 and videos.shape[3] == height and videos.shape[4] == width:
+                return videos
+            if videos.shape[2] == 3 and videos.shape[3] == height and videos.shape[4] == width:
+                return videos.permute(0, 2, 1, 3, 4).contiguous()
+            videos = videos.float().div(255.0)
+            if videos.shape[-1] == 3:
+                videos = videos.permute(0, 1, 4, 2, 3).contiguous()
+
         if videos.shape[1] == 3:
             return videos
         if videos.shape[2] == 3:
+            if videos.shape[3] == height and videos.shape[4] == width:
+                return videos.permute(0, 2, 1, 3, 4).mul(2.0).sub(1.0).contiguous()
             return self.video_processor.preprocess_video(videos, height=height, width=width)
         raise ValueError(f"Unsupported `videos` shape {tuple(videos.shape)}; expected (B,3,T,H,W) or (B,T,3,H,W).")
+
+    def _masked_future_flow_loss(self, inputs, condition_mask, timestep, prompts,
+                                 padding_mask, target, valid_future, cond_count):
+        """Supervise only complete causal latent groups, without padded keys.
+
+        Each rank executes the same group schedule. Empty local groups use a
+        zero-weight dummy forward, retaining a graph for distributed training.
+        """
+        # DataLoader frame masks start on CPU; index_select requires indices
+        # on the same device as the latent tensors, including non-empty groups.
+        valid_future = valid_future.to(device=inputs.device, dtype=torch.bool)
+        lengths = valid_future.long().sum(dim=1)
+        numerator = inputs.new_zeros((), dtype=torch.float32)
+        for length in range(1, target.shape[2] + 1):
+            selected = torch.nonzero(lengths == length, as_tuple=False).flatten()
+            has_targets = selected.numel() > 0
+            if not has_targets:
+                selected = torch.zeros(1, dtype=torch.long, device=inputs.device)
+            end = cond_count + length
+            pred = self.transformer(
+                hidden_states=inputs.index_select(0, selected)[:, :, :end],
+                condition_mask=condition_mask.index_select(0, selected)[:, :, :end],
+                timestep=timestep.index_select(0, selected)[:, :, :end],
+                encoder_hidden_states=prompts.index_select(0, selected),
+                padding_mask=padding_mask, return_dict=False,
+            )[0][:, :, cond_count:end]
+            if has_targets:
+                truth = target.index_select(0, selected)[:, :, :length]
+                numerator = numerator + (pred.float() - truth.float()).square().sum()
+            else:
+                numerator = numerator + pred.float().sum() * 0.0
+        elements_per_slot = target.shape[1] * target.shape[3] * target.shape[4]
+        return valid_element_mean(numerator, valid_future.sum() * elements_per_slot)
 
     def forward(
         self,
@@ -632,6 +948,7 @@ class Cosmos25FeatureExtractor(nn.Module):
         gt_future_videos: Optional[torch.Tensor] = None,  # (B,Tf,3,H,W) float in [0,1]
         return_pred_future_video: bool = False,
         fixed_seed: Optional[int] = None,
+        video_frame_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if height % 16 != 0 or width % 16 != 0:
             raise ValueError(f"`height` and `width` must be divisible by 16 but are {height} and {width}.")
@@ -674,8 +991,17 @@ class Cosmos25FeatureExtractor(nn.Module):
                     max_sequence_length=self.max_sequence_length,
                 )
 
-            videos_bcthw = self._coerce_videos_to_bcthw(videos, height=height, width=width)
-            videos_bcthw = videos_bcthw.to(device=device, dtype=self.vae.dtype) ##[-1,1]
+            if isinstance(videos, torch.Tensor) and videos.dtype == torch.uint8:
+                # Transfer compact uint8 (4x smaller PCIe H2D) and normalize directly on GPU.
+                videos_gpu = videos.to(device=device, non_blocking=True)
+                videos_bcthw = self._coerce_videos_to_bcthw(videos_gpu, height=height, width=width)
+                if videos_bcthw.dtype == torch.uint8:
+                    videos_bcthw = videos_bcthw.to(dtype=self.vae.dtype).mul_(2.0 / 255.0).sub_(1.0)
+                else:
+                    videos_bcthw = videos_bcthw.to(dtype=self.vae.dtype)
+            else:
+                videos_bcthw = self._coerce_videos_to_bcthw(videos, height=height, width=width)
+                videos_bcthw = videos_bcthw.to(device=device, dtype=self.vae.dtype) ##[-1,1]
             num_frames_in = int(videos_bcthw.shape[2])
             # NOTE: Cosmos VAE is temporally downsampled (vae_scale_factor_temporal > 1).
             temporal_factor = int(getattr(self, "vae_scale_factor_temporal", 1) or 1)
@@ -775,28 +1101,49 @@ class Cosmos25FeatureExtractor(nn.Module):
                 in_latents = in_latents.to(transformer_dtype)
                 in_timestep = cond_indicator * cond_timestep + (1 - cond_indicator) * sigma_t
 
-                self._early_exit_armed = self.early_exit_after_extract
-                try:
-                    model_out = self._feature_transformer_forward(
+                if self.early_exit_after_extract and self._can_use_direct_early_exit():
+                    if need_generate or gt_future_videos is not None or return_pred_future_video:
+                        raise RuntimeError(
+                            "early_exit_after_extract cannot be used while future-video "
+                            "generation or supervision is enabled"
+                        )
+                    self._capture_hidden_enabled = False
+                    self._early_exit_armed = False
+                    hidden_first = self._feature_transformer_early_exit(
                         detach=detach,
-                        need_generate=need_generate,
                         hidden_states=in_latents,
                         condition_mask=cond_mask_t,
                         timestep=in_timestep,
                         encoder_hidden_states=prompt_embeds,
                         padding_mask=padding_mask,
-                        return_dict=False,
-                    )[0]
-                except _EarlyExitAfterExtract as early_exit:
-                    if need_generate or gt_future_videos is not None or return_pred_future_video:
-                        raise RuntimeError(
-                            "early_exit_after_extract cannot be used while future-video "
-                            "generation or supervision is enabled"
-                        ) from early_exit
-                    hidden_first = early_exit.hidden
+                    )
+                    if detach:
+                        hidden_first = hidden_first.detach()
+                    self._cached_hidden.append(hidden_first)
                     model_out = None
-                finally:
-                    self._early_exit_armed = False
+                else:
+                    self._early_exit_armed = self.early_exit_after_extract
+                    try:
+                        model_out = self._feature_transformer_forward(
+                            detach=detach,
+                            need_generate=need_generate,
+                            hidden_states=in_latents,
+                            condition_mask=cond_mask_t,
+                            timestep=in_timestep,
+                            encoder_hidden_states=prompt_embeds,
+                            padding_mask=padding_mask,
+                            return_dict=False,
+                        )[0]
+                    except _EarlyExitAfterExtract as early_exit:
+                        if need_generate or gt_future_videos is not None or return_pred_future_video:
+                            raise RuntimeError(
+                                "early_exit_after_extract cannot be used while future-video "
+                                "generation or supervision is enabled"
+                            ) from early_exit
+                        hidden_first = early_exit.hidden
+                        model_out = None
+                    finally:
+                        self._early_exit_armed = False
 
                 # Replace conditional-frame velocity with gt_velocity (diffusers behavior)
                 if gt_velocity is not None and model_out is not None:
@@ -844,7 +1191,10 @@ class Cosmos25FeatureExtractor(nn.Module):
                         pred_video = pred_video_full
 
                 if gt_future_videos is not None:
-                    gt = gt_future_videos
+                    # Keep video targets and their masks on the model device.
+                    # Otherwise the latent validity indices remain on CPU and
+                    # concatenating conditioning frames also copies them back.
+                    gt = gt_future_videos.to(device=device)
                     if gt.ndim == 5 and gt.shape[2] == 3:
                         # (B,T,3,H,W) OK
                         pass
@@ -853,6 +1203,13 @@ class Cosmos25FeatureExtractor(nn.Module):
                         gt = gt.permute(0, 2, 1, 3, 4).contiguous()
                     else:
                         raise ValueError(f"gt_future_videos must be (B,T,3,H,W) or (B,3,T,H,W), got {tuple(gt.shape)}")
+
+                    if video_frame_mask is not None:
+                        video_frame_mask = video_frame_mask.to(device=gt.device, dtype=torch.bool)
+                        expected = num_frames_in + gt.shape[1]
+                        if video_frame_mask.shape != (gt.shape[0], expected):
+                            raise ValueError("video_frame_mask must match conditioning + future pixel frames")
+                        gt = torch.where(video_frame_mask[:, num_frames_in:, None, None, None], gt, torch.zeros_like(gt))
 
                     # Loss type: pixel_l1 | pixel_mse | latent_mse | flow_matching (latent-space)
                     # `loss_type` is resolved above to allow skipping sampling/decode in flow-matching-only training.
@@ -942,21 +1299,25 @@ class Cosmos25FeatureExtractor(nn.Module):
                             in_latents_fm = cond_mask_t * cond_latents + (1 - cond_mask_t) * xt_full.to(transformer_dtype)
                             in_timestep_fm = cond_indicator * cond_timestep + (1 - cond_indicator) * t_B1T11
 
-                            v_pred = self.transformer(
-                                hidden_states=in_latents_fm,
-                                condition_mask=cond_mask_t,
-                                timestep=in_timestep_fm,
-                                encoder_hidden_states=prompt_embeds,
-                                padding_mask=padding_mask,
-                                return_dict=False,
-                            )[0]
+                            target = z_future - x0_future
+                            if video_frame_mask is None:
+                                v_pred = self.transformer(
+                                    hidden_states=in_latents_fm, condition_mask=cond_mask_t,
+                                    timestep=in_timestep_fm, encoder_hidden_states=prompt_embeds,
+                                    padding_mask=padding_mask, return_dict=False,
+                                )[0]
+                                future_loss = valid_element_mean(
+                                    (v_pred[:, :, cond_count:cond_count + T_sup].float() - target.float()).square().sum(),
+                                    target.numel(),
+                                )
+                            else:
+                                latent_mask = complete_latent_mask(video_frame_mask, temporal_factor, gt_latents_norm.shape[2])
+                                valid_future = latent_mask[:, cond_count:cond_count + T_sup]
+                                future_loss = self._masked_future_flow_loss(
+                                    in_latents_fm, cond_mask_t, in_timestep_fm, prompt_embeds,
+                                    padding_mask, target, valid_future, cond_count,
+                                )
 
-                            # Supervise only future frames: v* = z - x0
-                            v_tgt_future = (z_future - x0_future).to(device=v_pred.device, dtype=v_pred.dtype)
-                            v_pred_future = v_pred[:, :, cond_count : cond_count + T_sup]
-
-                            future_loss = F.mse_loss(v_pred_future.float(), v_tgt_future.float())
-                            
                     elif loss_type == "latent_mse":
                         # Build full GT pixel video (B,3,T_in+T_f,H,W)
                         gt_bcthw = gt.permute(0, 2, 1, 3, 4).contiguous()
@@ -973,10 +1334,14 @@ class Cosmos25FeatureExtractor(nn.Module):
                         if pred_latents_future.numel() == 0 or gt_latents_future.numel() == 0:
                             future_loss = torch.tensor(0.0, device=latents.device, dtype=latents.dtype)
                         else:
-                            future_loss = F.mse_loss(
-                                pred_latents_future.float(),
-                                gt_latents_future.to(pred_latents_future.device, dtype=torch.float32),
-                            )
+                            error = (pred_latents_future.float() - gt_latents_future.to(pred_latents_future.device, dtype=torch.float32)).square()
+                            if video_frame_mask is None:
+                                valid = torch.ones_like(error, dtype=torch.bool)
+                            else:
+                                valid = complete_latent_mask(video_frame_mask, self.vae_scale_factor_temporal,
+                                                             gt_latents_norm.shape[2])[:, cond_count:cond_count + error.shape[2]]
+                                valid = valid[:, None, :, None, None].expand_as(error)
+                            future_loss = valid_element_mean(torch.where(valid, error, torch.zeros_like(error)).sum(), valid.sum())
                     else:
                         # Pixel supervision: only on future frames (skip t0)
                         if pred_video_full is None:
@@ -990,9 +1355,12 @@ class Cosmos25FeatureExtractor(nn.Module):
                                 pred_future = pred_video_full[:, -tf:]
                             gt_pix = gt.to(pred_future.device, dtype=pred_future.dtype)
                             if loss_type in ("pixel_mse", "mse"):
-                                future_loss = F.mse_loss(pred_future, gt_pix)
+                                error = (pred_future.float() - gt_pix.float()).square()
                             else:
-                                future_loss = torch.abs(pred_future - gt_pix).mean()
+                                error = torch.abs(pred_future.float() - gt_pix.float())
+                            valid = (torch.ones_like(error, dtype=torch.bool) if video_frame_mask is None else
+                                     video_frame_mask[:, num_frames_in:num_frames_in + tf, None, None, None].expand_as(error))
+                            future_loss = valid_element_mean(torch.where(valid, error, torch.zeros_like(error)).sum(), valid.sum())
 
             if detach:
                 hidden = hidden.detach()
@@ -1076,6 +1444,8 @@ class _Cosmos25_Interface(nn.Module):
             early_exit_after_extract=early_exit_after_extract,
             load_text_encoder=load_text_encoder,
             feature_forward_no_grad=bool(cosmos_cfg.get("feature_forward_no_grad", True)),
+            compile_frozen_backbone=bool(cosmos_cfg.get("compile_frozen_backbone", False)),
+            vae_encode_batch_size=int(cosmos_cfg.get("vae_encode_batch_size", 32)),
         )
 
         # Try to set vl_hidden_dim in config if missing
@@ -1135,6 +1505,7 @@ class _Cosmos25_Interface(nn.Module):
         self,
         images: Sequence[Sequence[Any]],
         instructions: Sequence[str],
+        video_frame_masks=None,
         **kwargs,
     ) -> dict:
         """
@@ -1154,25 +1525,56 @@ class _Cosmos25_Interface(nn.Module):
         all_future = []    # frames 1..T-1 per sample
         n_future = None
 
-        for views in images:
-            if not isinstance(views, (list, tuple)) or len(views) == 0:
-                raise ValueError("Each sample must provide at least 1 view image")
+        # Fast uint8 path when action-only (no future video supervision): avoid per-frame float32 CPU conversion.
+        fast_uint8_ok = (not self.compute_future_video_loss) and len(images) > 0
+        if fast_uint8_ok:
+            cond_u8 = []
+            ref_shape = None
+            for views in images:
+                if not isinstance(views, (list, tuple)) or len(views) == 0:
+                    raise ValueError("Each sample must provide at least 1 view image")
+                v0 = views[0]
+                if isinstance(v0, np.ndarray) and v0.dtype == np.uint8 and v0.ndim == 3 and v0.shape[2] == 3:
+                    arr = v0
+                elif not isinstance(v0, (torch.Tensor, np.ndarray)):
+                    arr = np.asarray(v0, dtype=np.uint8)
+                    if arr.ndim != 3 or arr.shape[2] != 3:
+                        fast_uint8_ok = False
+                        break
+                else:
+                    fast_uint8_ok = False
+                    break
+                if ref_shape is None:
+                    ref_shape = arr.shape
+                elif arr.shape != ref_shape:
+                    fast_uint8_ok = False
+                    break
+                cond_u8.append(arr)
+            if fast_uint8_ok:
+                # (B, T=1, H, W, 3) uint8 -> pinned/transferred 4x faster and normalized on GPU.
+                videos = torch.from_numpy(np.stack(cond_u8, axis=0)).unsqueeze(1)
+                height, width = int(ref_shape[0]), int(ref_shape[1])
 
-            # Action-only TTT needs only the conditioning frame. Avoid converting
-            # and stacking future frames when their frozen auxiliary loss is off.
-            cond = self._to_chw_float01(views[0])
-            all_cond.append(cond)
-            if self.compute_future_video_loss and len(views) > 1:
-                future = torch.stack(
-                    [self._to_chw_float01(v) for v in views[1:]], dim=0
-                )  # (T_f, C, H, W)
-                all_future.append(future)
-                if n_future is None:
-                    n_future = future.shape[0]
+        if not fast_uint8_ok:
+            for views in images:
+                if not isinstance(views, (list, tuple)) or len(views) == 0:
+                    raise ValueError("Each sample must provide at least 1 view image")
 
-        # videos (condition): (B, T=1, C, H, W)
-        videos = torch.stack(all_cond, dim=0).unsqueeze(1)
-        height, width = int(videos.shape[-2]), int(videos.shape[-1])
+                # Action-only TTT needs only the conditioning frame. Avoid converting
+                # and stacking future frames when their frozen auxiliary loss is off.
+                cond = self._to_chw_float01(views[0])
+                all_cond.append(cond)
+                if self.compute_future_video_loss and len(views) > 1:
+                    future = torch.stack(
+                        [self._to_chw_float01(v) for v in views[1:]], dim=0
+                    )  # (T_f, C, H, W)
+                    all_future.append(future)
+                    if n_future is None:
+                        n_future = future.shape[0]
+
+            # videos (condition): (B, T=1, C, H, W)
+            videos = torch.stack(all_cond, dim=0).unsqueeze(1)
+            height, width = int(videos.shape[-2]), int(videos.shape[-1])
 
         # future_videos: (B, T_f, C, H, W) or None
         future_videos = None
@@ -1185,6 +1587,8 @@ class _Cosmos25_Interface(nn.Module):
             "height": height,
             "width": width,
             "future_videos": future_videos,
+            **({"video_frame_mask": torch.as_tensor(np.stack(video_frame_masks), dtype=torch.bool)}
+               if video_frame_masks is not None else {}),
         }
 
     @staticmethod
@@ -1213,6 +1617,7 @@ class _Cosmos25_Interface(nn.Module):
         output_hidden_states: bool = True,
         return_dict: bool = True,
         future_videos: Optional[torch.Tensor] = None,
+        video_frame_mask: Optional[torch.Tensor] = None,
         predict_future: bool = False,
         **kwargs,
     ):
@@ -1250,6 +1655,7 @@ class _Cosmos25_Interface(nn.Module):
                 width=width,
                 detach=True,
                 gt_future_videos=future_videos,
+                video_frame_mask=video_frame_mask,
                 return_pred_future_video=False,
                 num_inference_steps=future_steps,
                 num_frames_out=train_num_frames_out,

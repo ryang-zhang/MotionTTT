@@ -1,0 +1,195 @@
+# Stage 1.4 (K=128, 2.13m @ 30Hz, TBPTT=64, Tier-0 Opt): Continue strictly from Stage 1.3 K=64 final_model (~5.0h).
+# Hardware: gpu3 (8x NVIDIA RTX A6000 48 GB), isolated workspace /mnt/ssd2/ruiyangz/Yuming.
+
+run_id: motionttt_ode_stage1_k128_tbptt64_padhalf_qknorm_ditb_gpu3
+run_root_dir: /mnt/ssd2/ruiyangz/Yuming/checkpoints
+seed: 42
+trackers: [jsonl, wandb, tensorboard]
+wandb_entity: offline
+wandb_project: MotionTTT_ODE_4min_gpu3
+is_debug: false
+
+framework:
+  name: DiT4DiT
+  cosmos25:
+    future_num_inference_steps: 1
+    future_loss_type: flow_matching
+    extract_layer: 17
+    base_model: /mnt/ssd2/ruiyangz/Yuming/trained_models/Cosmos-Predict2.5-2B
+    attn_implementation: flash_attention_2
+    prompt_embeds_path: /mnt/ssd2/ruiyangz/Yuming/trained_models/prompt_cache/cosmos25_ttt_pretrain_rbc_seq512_bf16
+    expected_prompt: null
+    prompt_cache_lru_size: 4
+    cache_projected_prompt_embeds: true
+    projected_prompt_cache_size: 256
+    offload_text_encoder_after_load: true
+    vl_hidden_dim: 2048
+    training: joint
+    compute_future_video_loss: false
+    early_exit_after_extract: true
+    compile_frozen_backbone: true
+    flow_matching:
+      time_distribution: uniform
+      high_sigma_ratio: null
+      high_sigma_min: null
+    conditional_frame_timestep: 0.0001
+
+  action_model:
+    action_head_type: ode
+    action_model_type: DiT-B
+    hidden_size: 2560
+    num_register_tokens: 16
+    action_dim: 38
+    state_dim: 68
+    future_action_window_size: 49
+    action_horizon: 50
+    past_action_window_size: 0
+    repeated_diffusion_steps: 1
+    multi_embodiment: false
+    max_num_embodiments: 32
+    diffusion_model_cfg:
+      cross_attention_dim: 2048
+      dropout: 0.1
+      final_dropout: true
+      interleave_self_attention: true
+      norm_type: ada_norm
+      num_layers: 16
+      output_dim: 2560
+      positional_embeddings: null
+      ttt_enabled: true
+      ttt_memory_hidden_dim: 1536
+      ttt_base_inner_lr: 0.1
+      # Tier-0 T0-6: 20x stronger initial TTT gate gradient (un-starves 33M fresh TTT params)
+      ttt_gate_init: 0.02
+      ttt_rope_theta: 10000.0
+      ttt_qk_norm: true
+      ttt_out_norm: true
+      gradient_checkpointing: true
+      ttt_tbptt_chunk_size: 64
+      compile_dit_step: true
+    ode_cfg:
+      state_in_dit: true
+      num_query_tokens: 0
+      z_dim: 512
+      cond_slot_dim: 64
+      vf_width: 768
+      vf_num_layers: 4
+      velocity_max: 10.0
+      use_chunk_phase: false
+      # Calibrated to ttt_pretrain 30 Hz FPS + Tier-0 T0-5 stride=2 (eliminates +62.6% RK2 contraction overshoot)
+      train_hz: 30.0
+      train_solver: rk2
+      train_stride: 2
+      train_substeps: 1
+      dense_output_mode: hermite
+      ode_checkpoint_segments: 0
+      perturb_prob: 0.5
+      perturb_sigma: 0.04
+      perturb_half_life_sec: 0.10
+      on_policy_perturb_prob: 0.0
+      # Tier-0 T0-7: Horizon-rebalanced Huber + 3-frame smoothed velocity supervision
+      path_huber_delta: 0.15
+      exec_horizon_loss_weight: 2.0
+      tail_horizon_loss_weight: 0.5
+      vel_loss_weight: 0.03
+      vel_loss_stride: 3
+      vel_huber_delta: 1.0
+      use_init_action_head: true
+      init_action_hidden_dim: 512
+      init_action_loss_weight: 0.02
+      init_episode_start_weight: 3.0
+      init_start_sub_prob: 0.05
+      use_diversity_head: false
+      num_gmm_components: 12
+      diversity_hidden_dim: 512
+      diversity_loss_weight: 1.0
+      diversity_infer_mode: component_mean
+      infer_solver: rk2
+      infer_stride: 2
+      infer_substeps: 1
+      compile_ode_solver: true
+      compile_dit_infer: true
+      infer_execution_horizon: 30
+      infer_action_clamp: [-1.0, 1.0]
+      embodiment_layout: g1_dex3_head
+      sincos_layout: per_key_ttt_pretrain
+      reset_mode: hybrid_analytical
+
+datasets:
+  vla_data:
+    dataset_py: lerobot_datasets
+    data_root_dir: /mnt/ssd2/ruiyangz/Yuming/data
+    data_mix: ttt_pretrain_g1_dex3_head
+    dataset_collection_rel: ttt_pretrain
+    include_state: true
+    include_prev_action: true
+    action_type: joint_position
+    default_image_resolution: [3, 224, 448]
+    # 8 GPUs * per_device=4 * grad_accum=2 = global batch 64
+    per_device_batch_size: 4
+    num_workers: 6
+    prefetch_factor: 2
+    persistent_workers: true
+    pin_memory: true
+    sequence_length: 128
+    sequence_action_horizon: 50
+    sequence_anchor_stride: 30
+    sequence_start_stride: 60
+    sequence_index_rel: ttt_pretrain_sequence_indices_anchor30_start60_padhalf
+    sequence_sampling_alpha: null
+    verify_sequence_video_paths: true
+    video_backend_per_collection_source:
+      RoboColosseum: torchcodec
+    compact_all_steps: true
+    load_all_data_for_training: true
+    load_future_video_frames: false
+    obs: ["image_0"]
+    image_size: [224, 448]
+    delete_pause_frame: false
+    video_delta_indices: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    max_state_dim: 68
+    max_action_dim: 38
+    action_video_freq_ratio: 2
+
+trainer:
+  max_train_steps: 400
+  num_warmup_steps: 30
+  save_interval: 200
+  eval_interval: 200
+  eval_at_end: true
+  enable_tensorboard: true
+  ttt_diagnostics_frequency: 100
+  learning_rate:
+    base: 2.0e-05
+    action_model.cond_readout: 2.0e-05
+    action_model.vector_field: 2.0e-05
+    action_model.init_action_head: 2.0e-05
+    action_model.register_tokens: 2.0e-05
+    action_model.model.transformer_blocks.1.ttt: 2.0e-05
+    action_model.model.transformer_blocks.3.ttt: 2.0e-05
+    action_model.model.transformer_blocks.5.ttt: 2.0e-05
+    action_model.model.transformer_blocks.7.ttt: 2.0e-05
+    action_model.model.transformer_blocks.9.ttt: 2.0e-05
+    action_model.model.transformer_blocks.11.ttt: 2.0e-05
+    action_model.model.transformer_blocks.13.ttt: 2.0e-05
+    action_model.model.transformer_blocks.15.ttt: 2.0e-05
+    action_model: 2.0e-05
+  lr_scheduler_type: warmup_stable_decay
+  scheduler_specific_kwargs:
+    num_stable_steps: 370
+    num_decay_steps: 0
+    min_lr_ratio: 0.0
+  freeze_modules: ""
+  trainable_modules: action_model
+  checkpoint_load_mode: strict
+  pretrained_checkpoint: null
+  repeated_diffusion_steps: 1
+  logging_frequency: 10
+  gradient_clipping: 1.0
+  gradient_accumulation_steps: 2
+  optimizer:
+    name: AdamW
+    betas: [0.9, 0.95]
+    eps: 1.0e-08
+    weight_decay: 1.0e-03
+  is_resume: false

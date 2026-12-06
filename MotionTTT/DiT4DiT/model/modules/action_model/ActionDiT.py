@@ -6,7 +6,7 @@
 # Modification: [modify to match with DiT4DiT].
 
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import torch
 import torch.nn.functional as F
@@ -22,6 +22,7 @@ from DiT4DiT.model.modules.action_model.flow_matching_head.action_encoder import
 )
 
 from DiT4DiT.model.modules.action_model.flow_matching_head.cross_attention_dit import DiT
+from DiT4DiT.model.masked_losses import valid_element_mean
 
 
 class CategorySpecificLinear(nn.Module):
@@ -182,6 +183,10 @@ class FlowmatchingActionHeadConfig(PretrainedConfig):
     num_inference_timesteps: int = field(
         default=None,
         metadata={"help": "Number of inference steps for noise diffusion."},
+    )
+    ttt_update_mode: str = field(
+        default="per_denoise",
+        metadata={"help": "Inference TTT updates: per_denoise or per_decision."},
     )
     max_num_embodiments: int = field(default=32, metadata={"help": "Number of embodiments."})
     tune_projector: bool = field(default=True, metadata={"help": "Whether to tune the projector."})
@@ -457,7 +462,7 @@ class FlowmatchingActionHead(nn.Module):
         # Slice out only the action portion of pred and target.
         squared_error = (pred_actions - velocity) ** 2
         masked_error = torch.where(action_mask, squared_error, torch.zeros_like(squared_error))
-        loss = masked_error.sum() / action_mask.sum().clamp_min(1.0)
+        loss = valid_element_mean(masked_error.sum(), action_mask.sum())
 
         if return_diagnostics:
             diagnostics = {"valid_action_count": action_mask.sum().detach()}
@@ -497,6 +502,8 @@ class FlowmatchingActionHead(nn.Module):
         embodiment_id: torch.Tensor = None,
         repeated_diffusion_steps: int = 1,
         return_diagnostics: bool = False,
+        sequence_valid_mask: torch.Tensor = None,
+        action_time_mask: torch.Tensor = None,
     ):
         """Sequence action forcing over K robot decisions.
 
@@ -535,6 +542,21 @@ class FlowmatchingActionHead(nn.Module):
                 "FlowmatchingActionHead is in multi_embodiment mode; "
                 "pass embodiment_id with shape (B, K)."
             )
+
+        if sequence_valid_mask is None:
+            sequence_valid_mask = torch.ones((batch_size, sequence_length), dtype=torch.bool, device=actions.device)
+        else:
+            sequence_valid_mask = sequence_valid_mask.to(device=actions.device, dtype=torch.bool)
+        if sequence_valid_mask.shape != (batch_size, sequence_length):
+            raise ValueError("sequence_valid_mask must have shape (B, K)")
+        if action_time_mask is None:
+            action_time_mask = action_mask.any(dim=-1)
+        else:
+            action_time_mask = action_time_mask.to(device=actions.device, dtype=torch.bool)
+        if action_time_mask.shape != actions.shape[:3]:
+            raise ValueError("action_time_mask must have shape (B, K, H)")
+        action_time_mask = action_time_mask & sequence_valid_mask[..., None]
+        action_mask = action_mask.bool() & action_time_mask[..., None]
 
         # Layout before flattening is [B, R, K, ...], so every (b, r) owns one
         # recurrent TTT trajectory and K is the only recurrent axis.
@@ -643,11 +665,22 @@ class FlowmatchingActionHead(nn.Module):
                 *encoder_attention_mask.shape[2:],
             )
 
+        prefix_length = sa_embs.shape[-2] - action_horizon
+        token_mask = torch.cat((
+            sequence_valid_mask[..., None].expand(-1, -1, prefix_length), action_time_mask,
+        ), dim=-1)
+        token_mask = token_mask[:, None].expand(batch_size, repeats, *token_mask.shape[1:]).reshape(
+            batch_size * repeats, sequence_length, -1)
+        sequence_valid = sequence_valid_mask[:, None].expand(batch_size, repeats, sequence_length).reshape(
+            batch_size * repeats, sequence_length)
+
         model_output, _ = self.model.forward_sequence(
             hidden_states=sa_embs,
             encoder_hidden_states=sequence_vl,
             encoder_attention_mask=sequence_attention_mask,
             timestep=sequence_t,
+            token_valid_mask=token_mask,
+            sequence_valid_mask=sequence_valid,
         )
         flat_model_output = model_output.reshape(
             batch_size * repeats * sequence_length,
@@ -661,7 +694,7 @@ class FlowmatchingActionHead(nn.Module):
         masked_error = torch.where(
             expanded_mask, squared_error, torch.zeros_like(squared_error)
         )
-        loss = masked_error.sum() / expanded_mask.sum().clamp_min(1.0)
+        loss = valid_element_mean(masked_error.sum(), expanded_mask.sum())
 
         if return_diagnostics:
             diagnostics = {"valid_action_count": expanded_mask.sum().detach()}
@@ -697,20 +730,27 @@ class FlowmatchingActionHead(nn.Module):
         embodiment_id: torch.Tensor = None,
         ttt_states=None,
         return_ttt_states: bool = False,
-        action_mask: torch.Tensor = None,
-        rtc_committed_actions: torch.Tensor = None,
-        ttt_update_mode: str = "per_decision",
-        rtc_soft_commit_steps: int = 0,
+        sequence_valid_mask: torch.Tensor = None,
+        action_time_mask: torch.Tensor = None,
+        ttt_update_mode: str | None = None,
     ):
         """Denoise one action chunk and optionally return its committed TTT state.
 
-        per_decision evaluates every solver step from the committed history;
-        per_denoise accumulates candidate fast weights across solver steps.
-        Both keep temporal RoPE on the robot-decision clock and return only
-        the final candidate, advancing the committed step counter once.
+        ``per_denoise`` carries updated fast weights between solver evaluations
+        while keeping temporal RoPE at the current robot decision. The fallback
+        ``per_decision`` starts every evaluation from the same history state.
+        Both commit the final candidate, advancing the step once per valid
+        decision. The argument overrides config; missing config defaults to
+        ``per_denoise``, including for older checkpoints.
         """
-        if ttt_update_mode not in {"per_decision", "per_denoise"}:
-            raise ValueError(f"Unknown TTT update mode: {ttt_update_mode!r}")
+        if ttt_update_mode is None:
+            ttt_update_mode = getattr(self.config, "ttt_update_mode", "per_denoise")
+        if ttt_update_mode not in ("per_denoise", "per_decision"):
+            raise ValueError(
+                "ttt_update_mode must be 'per_denoise' or 'per_decision', "
+                f"got {ttt_update_mode!r}"
+            )
+
         # Set initial actions as the sampled noise.
         batch_size = vl_embs.shape[0]
         device = vl_embs.device
@@ -723,38 +763,18 @@ class FlowmatchingActionHead(nn.Module):
             dtype=vl_embs.dtype,
             device=device,
         )
-        if action_mask is not None:
-            if action_mask.shape != actions.shape:
-                raise ValueError(f"action_mask must have shape {tuple(actions.shape)}")
-            action_mask = action_mask.to(device=device, dtype=torch.bool)
-            actions = torch.where(action_mask, actions, torch.zeros_like(actions))
-        initial_noise = actions.clone()
-        rtc_blend_weights = None
-        if rtc_committed_actions is not None:
-            rtc_committed_actions = rtc_committed_actions.to(device=device, dtype=actions.dtype)
-            if (rtc_committed_actions.ndim != 3
-                    or rtc_committed_actions.shape[0] != batch_size
-                    or rtc_committed_actions.shape[2] != self.action_dim
-                    or not 0 < rtc_committed_actions.shape[1] <= self.action_horizon):
-                raise ValueError(
-                    "rtc_committed_actions must have shape (B, <=action_horizon, action_dim), "
-                    f"got {tuple(rtc_committed_actions.shape)}"
-                )
-            reference_steps = rtc_committed_actions.shape[1]
-            soft_steps = int(rtc_soft_commit_steps)
-            if not 0 <= soft_steps < reference_steps:
-                raise ValueError(
-                    "rtc_soft_commit_steps must satisfy "
-                    f"0 <= soft < reference steps ({reference_steps}), got {soft_steps}"
-                )
-            if soft_steps:
-                hard_steps = reference_steps - soft_steps
-                positions = torch.arange(soft_steps, device=device, dtype=actions.dtype)
-                soft_weights = 0.5 * (1.0 + torch.cos(torch.pi * positions / soft_steps))
-                rtc_blend_weights = torch.cat([
-                    torch.ones(hard_steps, device=device, dtype=actions.dtype),
-                    soft_weights,
-                ]).view(1, reference_steps, 1)
+
+        token_mask = None
+        if sequence_valid_mask is not None or action_time_mask is not None:
+            if sequence_valid_mask is None:
+                sequence_valid_mask = torch.ones(batch_size, dtype=torch.bool, device=device)
+            else:
+                sequence_valid_mask = sequence_valid_mask.to(device=device, dtype=torch.bool)
+            if action_time_mask is None:
+                action_time_mask = sequence_valid_mask[:, None].expand(-1, self.action_horizon)
+            else:
+                action_time_mask = action_time_mask.to(device=device, dtype=torch.bool) & sequence_valid_mask[:, None]
+            actions = torch.where(action_time_mask[..., None], actions, torch.zeros_like(actions))
 
         num_steps = self.num_inference_timesteps
         if num_steps <= 0:
@@ -762,15 +782,15 @@ class FlowmatchingActionHead(nn.Module):
         dt = 1.0 / num_steps
 
         state_features = self._encode_state(state, embodiment_id)
-        base_ttt_states = ttt_states
+        solver_ttt_states = ttt_states
+        decision_steps = None
+        if ttt_update_mode == "per_denoise":
+            decision_steps = (
+                [s.step if s is not None else 0 for s in ttt_states]
+                if ttt_states is not None
+                else [0] * self.model.num_ttt_layers
+            )
         committed_ttt_states = None
-        # RoPE measures robot decisions in BOTH modes. The accumulated variant
-        # carries only fast weights across solver evaluations, not robot time.
-        decision_steps = (
-            [s.step for s in ttt_states] if ttt_states is not None
-            else [0] * self.model.num_ttt_layers
-        ) if ttt_update_mode == "per_denoise" else None
-        solver_ttt_states = base_ttt_states
 
         # Run denoising steps (t goes from 1 -> 0, i.e. noise -> clean).
         for t in range(num_steps):
@@ -793,6 +813,12 @@ class FlowmatchingActionHead(nn.Module):
                 if state_features is not None else action_features
             sa_embs = self._prepend_register_tokens(sa_embs)
 
+            mask_kwargs = {}
+            if sequence_valid_mask is not None:
+                prefix_length = sa_embs.shape[-2] - self.action_horizon
+                token_mask = torch.cat((sequence_valid_mask[:, None].expand(-1, prefix_length), action_time_mask), dim=-1)
+                mask_kwargs = {"token_valid_mask": token_mask, "ttt_update_mask": sequence_valid_mask}
+
             # Run model forward.
             model_output, candidate_ttt_states = self.model(
                 hidden_states=sa_embs,
@@ -800,6 +826,7 @@ class FlowmatchingActionHead(nn.Module):
                 timestep=timesteps_tensor,
                 ttt_states=solver_ttt_states,
                 return_ttt_states=True,
+                **mask_kwargs,
             )
             pred = self._decode_action(model_output, embodiment_id)
 
@@ -807,39 +834,19 @@ class FlowmatchingActionHead(nn.Module):
 
             # Update actions using euler integration (stepping from noise toward clean).
             actions = actions - dt * pred_velocity
-            if action_mask is not None:
-                actions = torch.where(action_mask, actions, torch.zeros_like(actions))
-
-            # RTC keeps the committed prefix on the rectified-flow path from
-            # its known clean actions to the noise used to initialise it. The
-            # optional soft suffix follows the same path with a cosine-decayed
-            # weight, handing control from the old plan to the new prediction.
-            if rtc_committed_actions is not None:
-                reference_steps = rtc_committed_actions.shape[1]
-                t_next = 1.0 - (t + 1) / float(num_steps)
-                rtc_actions = (
-                    (1.0 - t_next) * rtc_committed_actions
-                    + t_next * initial_noise[:, :reference_steps]
-                )
-                if rtc_blend_weights is None:
-                    actions[:, :reference_steps] = rtc_actions
-                else:
-                    actions[:, :reference_steps] = (
-                        rtc_blend_weights * rtc_actions
-                        + (1.0 - rtc_blend_weights) * actions[:, :reference_steps]
-                    )
-                if action_mask is not None:
-                    actions = torch.where(action_mask, actions, torch.zeros_like(actions))
+            if action_time_mask is not None:
+                actions = torch.where(action_time_mask[..., None], actions, torch.zeros_like(actions))
 
             if ttt_update_mode == "per_denoise":
-                from dataclasses import replace
+                # Carry fast weights at the original inner LR, but keep RoPE
+                # fixed for every solver evaluation of this robot decision.
                 solver_ttt_states = [
                     replace(candidate, step=step)
                     for candidate, step in zip(candidate_ttt_states, decision_steps)
                 ]
 
-            # A retains only the final update; B's final candidate contains all
-            # solver updates. Both expose one completed robot decision.
+            # Commit the original final candidate: valid examples advance by
+            # one decision, while masked examples keep their previous step.
             if t == num_steps - 1:
                 committed_ttt_states = candidate_ttt_states
 
@@ -865,16 +872,30 @@ class FlowmatchingActionHead(nn.Module):
 
 def get_action_model(config=None):
     """
-    Factory: build FlowmatchingActionHead from global framework config.
-    
-    Args:
-        config: Global config (expects config.framework.action_model namespace).
+    Factory: build action head from global framework config.
 
-    Returns:
-        FlowmatchingActionHead: Initialized FlowMatchingActionHead.
+    Selects ``FlowmatchingActionHead`` (default, ``action_head_type="flow_matching"``)
+    or ``ODEActionHead`` (``action_head_type="ode"``).
     """
-    return FlowmatchingActionHead(
-        full_config=config
+    action_cfg = getattr(getattr(config, "framework", None), "action_model", None)
+    head_type = "flow_matching"
+    if action_cfg is not None:
+        raw_type = (
+            action_cfg.get("action_head_type", "flow_matching")
+            if hasattr(action_cfg, "get")
+            else getattr(action_cfg, "action_head_type", "flow_matching")
+        )
+        if raw_type is not None:
+            head_type = str(raw_type).lower()
+    if head_type == "ode":
+        from DiT4DiT.model.modules.action_model.ode_head import ODEActionHead
+
+        return ODEActionHead(full_config=config)
+    if head_type == "flow_matching":
+        return FlowmatchingActionHead(full_config=config)
+    raise ValueError(
+        f"Unsupported framework.action_model.action_head_type: {head_type!r} "
+        "(expected 'flow_matching' or 'ode')"
     )
 
 

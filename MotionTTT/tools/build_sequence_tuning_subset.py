@@ -11,9 +11,16 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import sys
 
 import numpy as np
 from omegaconf import OmegaConf
+
+REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
+if str(REPOSITORY_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPOSITORY_ROOT))
+
+from DiT4DiT.dataloader.sequence_policy import INDEX_FORMAT_VERSION, TAIL_POLICY, END_UNCOVERED_THRESHOLD
 
 
 def build_subset(source_index, output_dir, config_path, train_fraction=0.1,
@@ -40,19 +47,22 @@ def build_subset(source_index, output_dir, config_path, train_fraction=0.1,
         config_name = name if name == "sequence_length" else f"sequence_{name}"
         if int(data_cfg[config_name]) != int(metadata[name]):
             raise ValueError(f"Config and source index differ: {config_name}")
-    if len({tuple(row[:2]) for row in spans}) != len(spans):
-        raise ValueError("Expected one span per episode")
+    if metadata.get("format_version") != INDEX_FORMAT_VERSION or metadata.get("tail_policy") != TAIL_POLICY:
+        raise ValueError("Rebuild source indices for the fixed masked tail policy")
+    # An episode owns a grid span and possibly an extra end-aligned span.
+    # Split whole episodes, never individual spans, to prevent train/val leakage.
+    episode_keys, row_to_episode = np.unique(spans[:, :2], axis=0, return_inverse=True)
     dataset_count = len(metadata["datasets"])
     actual_counts = np.zeros(dataset_count, dtype=np.int64)
     np.add.at(actual_counts, spans[:, 0], spans[:, 3])
     if not np.array_equal(actual_counts, original_counts):
         raise ValueError("Source index counts are inconsistent")
 
-    assignments = np.full(len(spans), "unused", dtype="<U10")
+    assignments = np.full(len(episode_keys), "unused", dtype="<U10")
     per_dataset = []
     for index, dataset in enumerate(metadata["datasets"]):
         relative = Path(dataset["path"]).relative_to(collection).as_posix()
-        positions = np.flatnonzero(spans[:, 0] == index)
+        positions = np.flatnonzero(episode_keys[:, 0] == index)
         count = len(positions)
         # Stable per-dataset randomization, independent of other strata sizes.
         digest = hashlib.sha256(f"{seed}:{relative}".encode()).digest()
@@ -79,12 +89,14 @@ def build_subset(source_index, output_dir, config_path, train_fraction=0.1,
         "action_horizon": metadata["action_horizon"],
         "anchor_stride": metadata["anchor_stride"], "start_stride": metadata["start_stride"],
         "required_robot_steps": (metadata["sequence_length"] - 1) * metadata["anchor_stride"] + metadata["action_horizon"],
-        "eligible_episodes": len(spans), "eligible_windows": int(spans[:, 3].sum()),
+        "minimum_real_steps": metadata["minimum_real_steps"], "tail_policy": metadata["tail_policy"],
+        "end_uncovered_threshold": END_UNCOVERED_THRESHOLD, "padded_tail_fraction": "2/K (strict)",
+        "eligible_episodes": len(episode_keys), "eligible_windows": int(spans[:, 3].sum()),
         "splits": {}, "per_dataset": per_dataset,
         "validation_scope": "Disjoint from this tuning train split; not unseen by checkpoints previously trained on the full collection. Original normalization statistics are retained.",
     }
     for split in ("train", "validation"):
-        selected = spans[assignments == split]
+        selected = spans[assignments[row_to_episode] == split]
         if not len(selected):
             raise ValueError(f"Empty {split} split")
         counts = np.zeros(dataset_count, dtype=np.int64)
@@ -106,17 +118,20 @@ def build_subset(source_index, output_dir, config_path, train_fraction=0.1,
             source["episodes"] += item[f"{split}_episodes"]
             source["windows"] += int(counts[item["dataset_index"]])
         manifest["splits"][split] = {
-            "episodes": len(selected), "windows": int(counts.sum()),
+            "episodes": int((assignments == split).sum()), "windows": int(counts.sum()),
             "index_rel": split_cfg.sequence_index_rel,
             "index_sha256": hashlib.sha256(index_path.read_bytes()).hexdigest(),
             "per_source": per_source,
         }
     with (output_dir / "episodes.jsonl").open("x") as handle:
-        for row, split in zip(spans, assignments):
-            index, episode, start, count = map(int, row)
-            handle.write(json.dumps({"split": str(split), "dataset": per_dataset[index]["dataset"],
+        for episode_number, (index, episode) in enumerate(episode_keys):
+            index, episode = int(index), int(episode)
+            rows = spans[row_to_episode == episode_number]
+            handle.write(json.dumps({"split": str(assignments[episode_number]),
+                                     "dataset": per_dataset[index]["dataset"],
                                      "dataset_index": index, "episode_index": episode,
-                                     "first_start": start, "windows": count}) + "\n")
+                                     "first_start": int(rows[0, 2]), "windows": int(rows[:, 3].sum()),
+                                     "spans": rows[:, 2:].tolist()}) + "\n")
     with (output_dir / "manifest.json").open("x") as handle:
         json.dump(manifest, handle, indent=2, ensure_ascii=False)
         handle.write("\n")

@@ -42,27 +42,71 @@ def build_dataloader(cfg, dataset_py="lerobot_datasets_oxe"):
         vla_dataset = get_vla_dataset(data_cfg=vla_dataset_cfg)
 
         sequence_length = int(vla_dataset_cfg.get("sequence_length", 1))
+        if sequence_length > 1 and len(vla_dataset) == 0:
+            from DiT4DiT.dataloader.sequence_policy import (
+                normalize_sequence_templates,
+                required_steps,
+            )
+
+            horizon = int(vla_dataset_cfg.get("sequence_action_horizon", 50))
+            anchor_strides = vla_dataset_cfg.get("sequence_anchor_strides")
+            if anchor_strides is None:
+                templates = normalize_sequence_templates(
+                    [0],
+                    [int(vla_dataset_cfg.get("sequence_anchor_stride", horizon))],
+                )
+                required = required_steps(sequence_length, horizon, templates[0])
+                raise ValueError(
+                    f"No trainable windows for K={sequence_length}: "
+                    f"trajectories must have L > {required} steps"
+                )
+            else:
+                templates = normalize_sequence_templates(
+                    vla_dataset_cfg.get("sequence_head_offsets", [0]),
+                    anchor_strides,
+                )
+            required = [
+                required_steps(sequence_length, horizon, template)
+                for template in templates
+            ]
+            raise ValueError(
+                f"No trainable windows for K={sequence_length}: L >= required; "
+                f"required steps by template={required}"
+            )
         sampler = build_sequence_sampler(
             vla_dataset, vla_dataset_cfg, seed=int(cfg.get("seed", 42))
         )
-        vla_train_dataloader = DataLoader(
-            vla_dataset,
-            batch_size=cfg.datasets.vla_data.per_device_batch_size,
-            collate_fn=collate_fn,
-            num_workers=int(vla_dataset_cfg.get("num_workers", 4)),
-            sampler=sampler,
-            shuffle=sequence_length > 1 and sampler is None,
-        )
+        num_workers = int(vla_dataset_cfg.get("num_workers", 4))
+        dataloader_kwargs = {
+            "batch_size": cfg.datasets.vla_data.per_device_batch_size,
+            "collate_fn": collate_fn,
+            "num_workers": num_workers,
+            "sampler": sampler,
+            "shuffle": sequence_length > 1 and sampler is None,
+            "pin_memory": bool(vla_dataset_cfg.get("pin_memory", True)),
+        }
+        if num_workers > 0:
+            dataloader_kwargs["prefetch_factor"] = int(
+                vla_dataset_cfg.get("prefetch_factor", 4)
+            )
+            dataloader_kwargs["persistent_workers"] = bool(
+                vla_dataset_cfg.get("persistent_workers", True)
+            )
+        vla_train_dataloader = DataLoader(vla_dataset, **dataloader_kwargs)
         if dist.get_rank() == 0:
             if sampler is not None:
                 logger.info(
-                    f"Sequence source sampling: alpha={sampler.alpha}, seed={sampler.seed}, "
-                    f"draws_per_epoch={len(sampler)}; shuffled cycles within each source"
+                    f"Sequence balanced sampling: group_by={sampler.grouping}, "
+                    f"alpha={sampler.alpha}, seed={sampler.seed}, "
+                    f"draws_per_epoch={len(sampler)}; shuffled cycles within each group"
                 )
                 for name, count, probability in zip(
-                    sampler.source_names, sampler.source_window_counts, sampler.source_probabilities
+                    sampler.group_names, sampler.group_window_counts, sampler.group_probabilities
                 ):
-                    logger.info(f"  source={name}: legal_windows={count}, probability={probability:.6%}")
+                    logger.info(
+                        f"  {sampler.grouping}={name}: legal_windows={count}, "
+                        f"probability={probability:.6%}"
+                    )
 
             output_dir = Path(cfg.output_dir)
             vla_dataset.save_dataset_statistics(output_dir / "dataset_statistics.json")

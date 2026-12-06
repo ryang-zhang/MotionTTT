@@ -153,8 +153,8 @@ def test_skipping_text_encoder_requires_an_offline_cache():
         _Cosmos25_Interface(config)
 
 
-def _forward_test_extractor(*, early_exit=False):
-    """Exercise the actual extractor forward using tiny CPU components."""
+def _forward_test_extractor(*, early_exit=False, device="cpu"):
+    """Exercise the actual extractor forward using tiny CPU or CUDA components."""
     extractor = _bare_extractor()
     modes = {"text": [], "vae": [], "transformer": []}
 
@@ -179,8 +179,8 @@ def _forward_test_extractor(*, early_exit=False):
             text = self.crossattn_proj(encoder_hidden_states).mean()
             return (self.transformer_blocks[0](hidden_states) + text,)
 
-    extractor.transformer = Transformer()
-    extractor.vae = Scale()
+    extractor.transformer = Transformer().to(device)
+    extractor.vae = Scale().to(device)
     extractor.vae.dtype = torch.float32
     extractor.scheduler = SimpleNamespace(
         set_timesteps=lambda count, device: None,
@@ -201,14 +201,14 @@ def _forward_test_extractor(*, early_exit=False):
 
     def encode_prompt(self, **kwargs):
         modes["text"].append(torch.is_grad_enabled())
-        return torch.ones(1, 4, 1), None
+        return torch.ones(1, 4, 1, device=self.device), None
 
     def coerce_video(self, videos, **kwargs):
         return videos
 
     def prepare_latents(self, video, **kwargs):
         modes["vae"].append(torch.is_grad_enabled())
-        latents = torch.ones(1, 1, 2, 1, 1)
+        latents = torch.ones(1, 1, 2, 1, 1, device=self.device)
         conditional = self.vae(latents) + video.mean()
         mask = torch.zeros_like(latents)
         mask[:, :, 0] = 1
@@ -216,7 +216,8 @@ def _forward_test_extractor(*, early_exit=False):
 
     def encode_video(self, video):
         assert not torch.is_grad_enabled()
-        return torch.zeros(1, 1, 2, 1, 1)
+        assert video.device == self.device
+        return torch.zeros(1, 1, 2, 1, 1, device=self.device)
 
     extractor.encode_prompt = MethodType(encode_prompt, extractor)
     extractor._coerce_videos_to_bcthw = MethodType(coerce_video, extractor)
@@ -322,3 +323,130 @@ def test_full_finetuning_config_enables_video_and_action_training():
     assert all(p.requires_grad for p in model.action_model.parameters())
     groups = build_param_lr_groups(model, cfg)
     assert {g["name"]: g["lr"] for g in groups} == {"backbone_interface": 1e-5, "action_model": 1e-4}
+
+
+def test_causal_wan_vae_single_frame_batched_matches_zero_padded_loop():
+    from diffusers.models.autoencoders.autoencoder_kl_wan import AutoencoderKLWan
+
+    torch.manual_seed(0)
+    vae = AutoencoderKLWan(
+        base_dim=16,
+        dim_mult=[1, 2, 2, 2],
+        num_res_blocks=1,
+        attn_scales=[],
+        temperal_downsample=[False, True, True],
+        z_dim=4,
+    ).eval()
+    extractor = _bare_extractor()
+    extractor.vae = vae
+    extractor.vae_scale_factor_temporal = 4
+    extractor.vae_scale_factor_spatial = 8
+    extractor.latents_mean = torch.zeros(1, 4, 1, 1, 1)
+    extractor.latents_std = torch.ones(1, 4, 1, 1, 1)
+    extractor.compile_frozen_backbone = False
+    extractor.vae_encode_batch_size = 2
+
+    x1 = torch.randn(4, 3, 1, 32, 32)
+    x9 = torch.cat([x1, torch.zeros(4, 3, 8, 32, 32)], dim=2)
+    with torch.no_grad():
+        ref_moments = torch.cat([vae._encode(v.unsqueeze(0)) for v in x9], dim=0)[:, :, :1]
+        fast_b1 = torch.cat(
+            [extractor._encode_wan_single_frame_moments(v.unsqueeze(0)) for v in x1], dim=0
+        )
+        fast_batch = extractor._encode_wan_single_frame_moments(x1)
+    torch.testing.assert_close(fast_b1, ref_moments, rtol=0, atol=0)
+    torch.testing.assert_close(fast_batch, ref_moments, rtol=1e-5, atol=1e-5)
+
+    with torch.no_grad():
+        latents, cond_latents, cond_mask, cond_indicator = extractor.prepare_latents(
+            video=x1,
+            batch_size=4,
+            num_channels_latents=4,
+            height=32,
+            width=32,
+            num_frames_in=1,
+            num_frames_out=9,
+            dtype=torch.float32,
+            device=torch.device("cpu"),
+        )
+    assert latents.shape == (4, 4, 3, 4, 4)
+    assert cond_latents.shape == (4, 4, 3, 4, 4)
+    assert torch.count_nonzero(cond_latents[:, :, 1:]).item() == 0
+    assert torch.all(cond_mask[:, :, :1] == 1)
+    assert torch.all(cond_mask[:, :, 1:] == 0)
+    assert torch.all(cond_indicator[:, :, :1] == 1)
+    assert torch.all(cond_indicator[:, :, 1:] == 0)
+
+
+def test_ttt_analytic_bmm_inner_gradient_matches_vmap_grad_reference():
+    import copy
+    import torch.nn.functional as F
+    from torch.func import functional_call, grad, vmap
+    from DiT4DiT.model.modules.action_model.flow_matching_head.ttt_layer import TTTLayer
+
+    torch.manual_seed(123)
+    layer_a = TTTLayer(dim=32, memory_hidden_dim=64, qk_norm=True, out_norm=True)
+    layer_b = copy.deepcopy(layer_a)
+    tokens_a = torch.randn(3, 10, 32, requires_grad=True)
+    tokens_b = tokens_a.detach().clone().requires_grad_(True)
+    tmask = torch.tensor(
+        [
+            [True] * 10,
+            [True] * 6 + [False] * 4,
+            [False] * 10,
+        ]
+    )
+    umask = torch.tensor([True, True, False])
+
+    out1_a, st1_a = layer_a(tokens_a, None, token_valid_mask=tmask, update_mask=umask)
+    out2_a, st2_a = layer_a(out1_a, st1_a, token_valid_mask=tmask, update_mask=umask)
+    out2_a.square().mean().backward()
+
+    def run_ref(layer, tokens, state):
+        x = torch.where((tmask & umask[:, None])[..., None], tokens, torch.zeros_like(tokens))
+        fw = layer._initial_fast_weights(x.shape[0]) if state is None else state[0]
+        step = 0 if state is None else state[1]
+        q, k, v = layer.to_qkv(x).chunk(3, dim=-1)
+        tm = tmask & umask[:, None]
+        q = torch.where(tm[..., None], layer._rms_normalize_fp32(q, layer.norm_eps), torch.zeros_like(q))
+        k = torch.where(tm[..., None], layer._rms_normalize_fp32(k, layer.norm_eps), torch.zeros_like(k))
+        q = layer._apply_temporal_rope(q, step)
+        k = layer._apply_temporal_rope(k, step)
+
+        def retrieve_one(w, inp):
+            return functional_call(layer.fast_model, w, (inp,), strict=True)
+
+        def inner_loss_one(w, kk, vv, valid):
+            pred = retrieve_one(w, kk)
+            err = torch.where(valid[:, None], (pred - vv).square(), torch.zeros_like(pred))
+            return err.sum() / (valid.sum() * pred.shape[-1]).clamp_min(1)
+
+        grads = vmap(grad(inner_loss_one), in_dims=(0, 0, 0, 0))(fw, k, v, tm)
+        lr = layer.inner_lr
+        nfw = {
+            n: torch.where(
+                umask.reshape(x.shape[0], *([1] * (w.ndim - 1))),
+                w - lr.to(device=w.device, dtype=w.dtype) * grads[n],
+                w,
+            )
+            for n, w in fw.items()
+        }
+        mo = vmap(retrieve_one, in_dims=(0, 0))(nfw, q)
+        trms = x.detach().float().square().mean(dim=-1, keepdim=True).sqrt()
+        mo = layer._rms_normalize_fp32(mo, layer.norm_eps) * trms
+        out = x + layer.gate.tanh() * mo
+        nstep = (
+            step if torch.is_tensor(step) else torch.full((x.shape[0],), step, dtype=torch.long)
+        ) + umask.long()
+        return out, (nfw, nstep)
+
+    out1_b, st1_b = run_ref(layer_b, tokens_b, None)
+    out2_b, st2_b = run_ref(layer_b, out1_b, st1_b)
+    out2_b.square().mean().backward()
+
+    torch.testing.assert_close(out2_a, out2_b, rtol=1e-5, atol=1e-6)
+    for name in st2_a.fast_weights:
+        torch.testing.assert_close(st2_a.fast_weights[name], st2_b[0][name], rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(tokens_a.grad, tokens_b.grad, rtol=1e-5, atol=1e-6)
+    for pa, pb in zip(layer_a.parameters(), layer_b.parameters()):
+        torch.testing.assert_close(pa.grad, pb.grad, rtol=1e-5, atol=1e-6)

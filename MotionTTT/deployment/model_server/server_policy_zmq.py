@@ -118,6 +118,8 @@ class ContinuousActionPolicyWrapper:
                 self._debugged_inputs = True
             if ex.get("state") is not None:
                 raw_state = np.asarray(ex["state"], dtype=np.float32)
+                if "raw_state" not in ex:
+                    ex["raw_state"] = raw_state.copy()
                 ex["state"] = self._sincos_pad_state(raw_state, self.max_state_dim)
             if self.embodiment_id is not None and "embodiment_id" not in ex:
                 ex["embodiment_id"] = self.embodiment_id

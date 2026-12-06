@@ -239,7 +239,6 @@ class baseframework(PreTrainedModel):
         expected_prompt: str | None = None,
         required_prompts: list[str] | None = None,
         prompt_cache_lru_size: int = 4,
-        model_path_aliases: dict[str, str] | None = None,
     ) -> None:
         """Load a v1 single-prompt file or v2 sharded prompt cache.
 
@@ -265,7 +264,6 @@ class baseframework(PreTrainedModel):
                 max_sequence_length=int(extractor.max_sequence_length),
                 required_prompts=required_prompts,
                 lru_size=prompt_cache_lru_size,
-                model_path_aliases=model_path_aliases,
             )
             if hasattr(extractor, "_cached_prompt_embeds"):
                 delattr(extractor, "_cached_prompt_embeds")

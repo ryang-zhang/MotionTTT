@@ -210,6 +210,10 @@ def test_mixture_rejects_mask_action_shape_mismatch(tmp_path):
 
 def test_overlapping_sequences_and_collation_keep_per_frame_validity(tmp_path):
     dataset = _make_dataset(tmp_path)
+    frame = pd.concat([dataset.curr_traj_data] * 12, ignore_index=True)
+    dataset._trajectory_lengths = np.array([60])
+    dataset._all_steps = CompactStepIndex([7], [60])
+    dataset.get_trajectory_data = lambda trajectory_id: frame
     sequences = LeRobotSequenceDataset(
         _make_mixture(dataset), sequence_length=2, action_horizon=3,
         anchor_stride=1, verify_video_paths=False,

@@ -236,6 +236,7 @@ class LeRobotActionDataset(Dataset):
         dataset_name: str | None = None,
         max_retries: int = 8,
         rebuild_cache: bool = False,
+        include_prev_action: bool = False,
     ) -> None:
         super().__init__()
         self.data_root_dir = Path(data_root_dir)
@@ -271,6 +272,7 @@ class LeRobotActionDataset(Dataset):
         self.dataset_name = dataset_name or self.data_root_dir.name
         self.max_retries = max(1, int(max_retries))
         self.rebuild_cache = bool(rebuild_cache)
+        self.include_prev_action = bool(include_prev_action)
 
         self.info = self._load_info()
         self.fps = float(self.info.get("fps", 30.0))
@@ -588,7 +590,7 @@ class LeRobotActionDataset(Dataset):
                 action_padded, action_mask = _pad_action(action_native, self.max_action_dim)
                 state_padded = _pad_state(state_native, self.max_state_dim)
 
-                return {
+                sample = {
                     "image": frames,
                     "lang": ep.instruction,
                     "action": action_padded,
@@ -597,6 +599,18 @@ class LeRobotActionDataset(Dataset):
                     "embodiment_id": self.embodiment_id,
                     "dataset_name": self.dataset_name,
                 }
+                if self.include_prev_action:
+                    if t0 > 0:
+                        prev_chunk, _ = self._read_action_chunk(ep, t0 - 1)
+                        prev_native = prev_chunk[0:1]
+                    else:
+                        prev_native = action_native[0:1]
+                    prev_padded, prev_mask = _pad_action(prev_native, self.max_action_dim)
+                    sample["prev_action"] = prev_padded[0]
+                    sample["prev_action_mask"] = prev_mask[0]
+                    sample["has_prev_action"] = bool(t0 > 0)
+                    sample["is_episode_start"] = bool(t0 == 0)
+                return sample
             except Exception as exc:  # noqa: BLE001
                 last_err = exc
                 ep_idx = random.randint(0, len(self.episodes) - 1)

@@ -72,6 +72,55 @@ TTT_PRETRAIN_ROBOT_TYPES = {
 }
 
 
+def _merge_state_action_modality_configs(
+    modality: str,
+    configs: list[dict],
+) -> dict:
+    """Merge equivalent state/action layouts with mixed absolute semantics.
+
+    ``absolute`` controls relative-value padding and rotation conversion. It is
+    safe to differ across non-rotation continuous channels because each leaf
+    keeps its own metadata for retrieval and padding. Rotation channels still
+    require the flag to agree because their transform depends on it.
+    """
+
+    if not configs:
+        raise ValueError(f"No {modality} modality configs to merge")
+    expected_keys = set(configs[0])
+    for config in configs[1:]:
+        if set(config) != expected_keys:
+            raise ValueError(
+                f"Incompatible {modality} modality keys: "
+                f"expected {sorted(expected_keys)}, got {sorted(config)}"
+            )
+
+    merged = {}
+    for key in sorted(expected_keys):
+        variants = [config[key] for config in configs]
+        structural_variants = [
+            {field: value for field, value in variant.items() if field != "absolute"}
+            for variant in variants
+        ]
+        if any(variant != structural_variants[0] for variant in structural_variants[1:]):
+            raise ValueError(
+                f"Incompatible {modality}.{key} modality metadata: "
+                f"{structural_variants}"
+            )
+
+        absolute_values = [bool(variant.get("absolute", True)) for variant in variants]
+        if len(set(absolute_values)) > 1 and variants[0].get("rotation_type") is not None:
+            raise ValueError(
+                f"Cannot mix absolute and relative rotation metadata for "
+                f"{modality}.{key}: {absolute_values}"
+            )
+
+        merged[key] = dict(variants[0])
+        # A mixed collection is not uniformly absolute. This flag is ignored
+        # for non-rotation transforms; leaf metadata still controls padding.
+        merged[key]["absolute"] = all(absolute_values)
+    return merged
+
+
 def compose_ttt_pretrain_video_streams(
     video_streams: list[list[torch.Tensor]],
 ) -> list[torch.Tensor]:
@@ -946,9 +995,23 @@ class LeRobotSingleDataset(Dataset):
             action.append(data[action_key])
         action = np.concatenate(action, axis=1)
 
-        return dict(
+        result = dict(
             action=action, action_mask=data["action_mask"], image=images, language=language
         )
+        if data.get("_has_prepended_prev_action", False):
+            prev_action = action[0]
+            action = action[1:]
+            result["action"] = action
+            result["prev_action"] = prev_action
+            raw_prev_mask = data.get("_prev_action_mask")
+            if raw_prev_mask is not None:
+                prev_mask = np.asarray(raw_prev_mask, dtype=bool)
+            else:
+                prev_mask = np.asarray(data["action_mask"][0], dtype=bool)
+            result["prev_action_mask"] = prev_mask
+            result["has_prev_action"] = bool(data.get("_has_prev_action", False))
+            result["is_episode_start"] = bool(data.get("_is_episode_start", False))
+        return result
 
     def get_step_data(self, trajectory_id: int, base_index: int) -> dict:
         """Get the RAW data for a single step in a trajectory. No transforms are applied.
@@ -984,7 +1047,107 @@ class LeRobotSingleDataset(Dataset):
             for key in self.modality_keys[modality]:
                 data[key] = self.get_data_by_modality(trajectory_id, modality, key, base_index)
         data["action_mask"] = self.get_action_mask(trajectory_id, base_index)
+        data.update(self.get_temporal_masks(trajectory_id, base_index))
+        self._attach_prev_action_if_enabled(data, trajectory_id, base_index)
         return data
+
+    def _attach_prev_action_if_enabled(
+        self, data: dict, trajectory_id: int, base_index: int
+    ) -> None:
+        if (
+            getattr(self, "data_cfg", None) is not None
+            and bool(self.data_cfg.get("include_prev_action", False))
+            and "action" in self.modality_keys
+            and len(self.modality_keys["action"]) > 0
+        ):
+            prev_raw_by_key, prev_mask, has_prev_action, is_ep_start = (
+                self._get_prev_action_raw_and_mask(trajectory_id, base_index)
+            )
+            for action_key in self.modality_keys["action"]:
+                data[action_key] = np.concatenate(
+                    [prev_raw_by_key[action_key], data[action_key]], axis=0
+                )
+            data["_has_prepended_prev_action"] = True
+            data["_prev_action_mask"] = prev_mask
+            data["_has_prev_action"] = has_prev_action
+            data["_is_episode_start"] = is_ep_start
+
+    def _get_prev_action_raw_and_mask(
+        self, trajectory_id: int, base_index: int
+    ) -> tuple[dict[str, np.ndarray], np.ndarray, bool, bool]:
+        """Read boundary-clamped raw a_{t-1} and its exact validity mask.
+
+        Bypasses ``use_sequence_zero_padding`` so ``base_index == 0`` clamps cleanly
+        to frame 0 rather than raw zero (which would become a spurious joint midpoint).
+        """
+        assert self.curr_traj_data is not None, f"No data found for {trajectory_id=}"
+        max_length = int(self.trajectory_lengths[self.get_trajectory_index(trajectory_id)])
+        prev_index = min(max(int(base_index) - 1, 0), max_length - 1)
+        in_bounds_anchor = 0 <= int(base_index) < max_length
+        has_prev_action = bool(0 < int(base_index) < max_length)
+        is_episode_start = bool(int(base_index) == 0 and max_length > 0)
+
+        action_keys = self.modality_keys["action"]
+        sources = {
+            self.lerobot_modality_meta.action[key.removeprefix("action.")].original_key
+            or key.removeprefix("action.")
+            for key in action_keys
+        }
+        prev_raw_by_key: dict[str, np.ndarray] = {}
+        mask_pieces: list[np.ndarray] = []
+        offset = 0
+        cached_mask_rows: dict[str, np.ndarray] = {}
+        for key in action_keys:
+            subkey = key.removeprefix("action.")
+            metadata = self.lerobot_modality_meta.action[subkey]
+            original_key = metadata.original_key or subkey
+            width = int(metadata.end - metadata.start)
+
+            raw_val = np.asarray(self.curr_traj_data[original_key].iloc[prev_index])
+            if raw_val.ndim == 0:
+                raw_val = raw_val.reshape(1)
+            prev_slice = raw_val[metadata.start : metadata.end].reshape(1, width)
+            prev_raw_by_key[key] = prev_slice
+
+            mask_key = f"{original_key}_mask"
+            if mask_key not in self.curr_traj_data.columns:
+                if "action_mask" in self.curr_traj_data.columns and len(sources) == 1:
+                    mask_key = "action_mask"
+                else:
+                    mask_key = None
+
+            if not in_bounds_anchor:
+                key_mask = np.zeros((width,), dtype=bool)
+            elif mask_key is None:
+                key_mask = self.native_action_mask[offset : offset + width].copy()
+            else:
+                if mask_key not in cached_mask_rows:
+                    row_mask = np.asarray(self.curr_traj_data[mask_key].iloc[prev_index])
+                    if row_mask.ndim == 0:
+                        row_mask = row_mask.reshape(1)
+                    cached_mask_rows[mask_key] = row_mask.astype(bool, copy=False)
+                key_mask = cached_mask_rows[mask_key][metadata.start : metadata.end].copy()
+            mask_pieces.append(key_mask)
+            offset += width
+
+        return (
+            prev_raw_by_key,
+            np.concatenate(mask_pieces, axis=0),
+            has_prev_action,
+            is_episode_start,
+        )
+
+    def get_temporal_masks(self, trajectory_id, base_index):
+        masks = {}
+        length = int(self.trajectory_lengths[self.get_trajectory_index(trajectory_id)])
+        action_indices = self.delta_indices[self.modality_keys["action"][0]] + base_index
+        masks["action_time_mask"] = (action_indices >= 0) & (action_indices < length)
+        masks["video_frame_masks"] = {
+            key: ((self.delta_indices.get(key, np.array([0])) + base_index >= 0)
+                  & (self.delta_indices.get(key, np.array([0])) + base_index < length))
+            for key in self.modality_keys.get("video", [])
+        }
+        return masks
 
     def get_action_mask(self, trajectory_id: int, base_index: int) -> np.ndarray:
         """Read label validity in the same time/channel order as the actions.
@@ -1236,8 +1399,12 @@ class LeRobotSingleDataset(Dataset):
         # print(f"{step_indices=}")
         # Get the trajectory index
         trajectory_index = self.get_trajectory_index(trajectory_id)
-        # Ensure the indices are within the valid range
-        # This is equivalent to padding the video with extra frames at the beginning and end
+        valid_frame_mask = (
+            (step_indices >= 0)
+            & (step_indices < self.trajectory_lengths[trajectory_index])
+        )
+        # Clamp only for decoding. Frames outside the episode are then replaced
+        # with zero-valued tensors and excluded by video_frame_mask.
         step_indices = np.maximum(step_indices, 0)
         step_indices = np.minimum(step_indices, self.trajectory_lengths[trajectory_index] - 1)
         assert key.startswith("video."), f"Video key must start with 'video.', got {key}"
@@ -1251,12 +1418,16 @@ class LeRobotSingleDataset(Dataset):
         # Get the corresponding video timestamps from the step indices
         video_timestamp = timestamp[step_indices]
 
-        return get_frames_by_timestamps(
+        frames = get_frames_by_timestamps(
             video_path.as_posix(),
             video_timestamp,
             video_backend=self.video_backend,
             video_backend_kwargs=self.video_backend_kwargs,
         )
+        if not valid_frame_mask.all():
+            frames = np.array(frames, copy=True)
+            frames[~valid_frame_mask] = 0
+        return frames
 
     def get_state_or_action(
         self,
@@ -1266,9 +1437,9 @@ class LeRobotSingleDataset(Dataset):
         base_index: int,
     ) -> np.ndarray:
         """Get the state or action data for a trajectory by a base index.
-        If the step indices are out of range, pad with the data:
-            if the data is stored in absolute format, pad with the first or last step data;
-            otherwise, pad with zero.
+        Outside sequence windows, absolute state/action values use boundary
+        padding for backward compatibility. Inside a sequence window, every
+        out-of-range value is zero-filled and masked by action_time_mask.
 
         Args:
             dataset (BaseSingleDataset): The dataset to retrieve the data from.
@@ -1310,11 +1481,19 @@ class LeRobotSingleDataset(Dataset):
         state_or_action_cfg = getattr(self.metadata.modalities, modality)[key]
 
         # Pad the data
+        use_sequence_zero_padding = (
+            getattr(self, "data_cfg", None) is not None
+            and int(self.data_cfg.get("sequence_length", 1)) > 1
+        )
         return self.retrieve_data_and_pad(
             array=data_array,
             step_indices=step_indices,
             max_length=max_length,
-            padding_strategy="first_last" if state_or_action_cfg.absolute else "zero",
+            padding_strategy=(
+                "zero"
+                if use_sequence_zero_padding or not state_or_action_cfg.absolute
+                else "first_last"
+            ),
         )
 
     def get_language(
@@ -1580,6 +1759,8 @@ class CachedLeRobotSingleDataset(LeRobotSingleDataset):
             for key in self.modality_keys[modality]:
                 data[key] = self.get_data_by_modality(trajectory_id, modality, key, base_index)
         data["action_mask"] = self.get_action_mask(trajectory_id, base_index)
+        data.update(self.get_temporal_masks(trajectory_id, base_index))
+        self._attach_prev_action_if_enabled(data, trajectory_id, base_index)
         return data
 
     def set_transforms_metadata(self, metadata: DatasetMetadata):
@@ -1935,8 +2116,12 @@ class LeRobotMixtureDataset(Dataset):
                         index = random.randint(0, len(self) - 1)
                     
                 raw_data = dataset.get_step_data(trajectory_id, step)
-                # Keep validity separate from action normalization/transforms.
+                # Keep validity and optional prev_action metadata separate from transforms.
                 sample_action_mask = raw_data.get("action_mask")
+                has_prepended_prev = bool(raw_data.pop("_has_prepended_prev_action", False))
+                raw_prev_action_mask = raw_data.pop("_prev_action_mask", None)
+                raw_has_prev_action = bool(raw_data.pop("_has_prev_action", False))
+                raw_is_episode_start = bool(raw_data.pop("_is_episode_start", False))
                 data = dataset.transforms(raw_data)
                 
                 # Process video keys and optionally expose a "next frame" for auxiliary future-frame supervision.
@@ -2056,6 +2241,10 @@ class LeRobotMixtureDataset(Dataset):
                 for action_key in dataset.modality_keys["action"]:
                     action.append(data[action_key])
                 action = np.concatenate(action, axis=1).astype(np.float16)
+                prev_action_native = None
+                if has_prepended_prev:
+                    prev_action_native = action[0]
+                    action = action[1:]
 
                 state = []
                 for state_key in dataset.modality_keys["state"]:
@@ -2118,6 +2307,27 @@ class LeRobotMixtureDataset(Dataset):
                     state_mask=state_mask,
                     embodiment_id=EMBODIMENT_TAG_MAPPING[dataset.tag],
                 )
+                out["action_time_mask"] = np.asarray(raw_data["action_time_mask"], dtype=bool)
+                # Every composed view at a timestep must be real. Match the
+                # pixel-space decimation above, before the VAE downsamples time.
+                video_masks = [np.asarray(raw_data["video_frame_masks"][key], dtype=bool)[::action_video_freq_ratio]
+                               for key in dataset.modality_keys["video"]]
+                out["video_frame_mask"] = np.logical_and.reduce(video_masks)
+                if has_prepended_prev and prev_action_native is not None:
+                    prev_action = np.pad(
+                        prev_action_native, (0, max_action_dim - n_action_dims), "constant"
+                    )
+                    prev_action_mask = np.zeros((max_action_dim,), dtype=bool)
+                    if raw_prev_action_mask is not None:
+                        prev_action_mask[:n_action_dims] = np.asarray(
+                            raw_prev_action_mask, dtype=bool
+                        )
+                    else:
+                        prev_action_mask[:n_action_dims] = action_mask[0, :n_action_dims]
+                    out["prev_action"] = prev_action
+                    out["prev_action_mask"] = prev_action_mask
+                    out["has_prev_action"] = raw_has_prev_action
+                    out["is_episode_start"] = raw_is_episode_start
                 return out
                 
             except Exception as e:
@@ -2351,10 +2561,10 @@ class LeRobotMixtureDataset(Dataset):
         merged_metadata["statistics"] = dataset_statistics
 
         # Merge the modality configs
-        modality_configs = defaultdict(set)
+        modality_configs = defaultdict(list)
         for metadata in metadata_dicts:
             for modality, configs in metadata["modalities"].items():
-                modality_configs[modality].add(json.dumps(configs))
+                modality_configs[modality].append(configs)
         merged_metadata["modalities"] = {}
         for modality, configs in modality_configs.items():
             if modality == "video" and len(configs) > 1:
@@ -2363,16 +2573,26 @@ class LeRobotMixtureDataset(Dataset):
                 # collator normalizes every view to its unified 224x448 image
                 # contract, so retain the union solely for transform metadata.
                 merged_video_configs = {}
-                for serialized in sorted(configs):
-                    for key, value in json.loads(serialized).items():
+                for config in configs:
+                    for key, value in config.items():
                         merged_video_configs.setdefault(key, value)
                 merged_metadata["modalities"][modality] = merged_video_configs
                 continue
+            if modality in {"state", "action"}:
+                merged_metadata["modalities"][modality] = (
+                    _merge_state_action_modality_configs(modality, configs)
+                )
+                continue
             # Check that all modality configs correspond to the same tag matches
-            assert (
-                len(configs) == 1
-            ), f"Multiple modality configs for modality {modality}: {list(configs)}"
-            merged_metadata["modalities"][modality] = json.loads(configs.pop())
+            unique_configs = {
+                json.dumps(config, sort_keys=True) for config in configs
+            }
+            if len(unique_configs) != 1:
+                raise ValueError(
+                    f"Multiple modality configs for modality {modality}: "
+                    f"{sorted(unique_configs)}"
+                )
+            merged_metadata["modalities"][modality] = configs[0]
 
         return DatasetMetadata.model_validate(merged_metadata)
 

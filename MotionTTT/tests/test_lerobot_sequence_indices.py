@@ -6,6 +6,7 @@ import pytest
 from omegaconf import OmegaConf
 
 from DiT4DiT.dataloader.gr00t_lerobot.datasets import CompactStepIndex
+from DiT4DiT.dataloader.sequence_policy import window_count
 from DiT4DiT.dataloader.lerobot_datasets import get_vla_dataset
 from DiT4DiT.dataloader.lerobot_sequence_dataset import (
     LeRobotSequenceDataset,
@@ -46,7 +47,7 @@ def test_compact_index_round_trip_without_materializing_windows(tmp_path, length
     assert loaded.per_dataset_window_counts == original.per_dataset_window_counts
     required = (length - 1) * 30 + 50
     assert len(loaded) == sum(
-        max(0, (episode_length - required) // 30 + 1)
+        window_count(episode_length, length, 50, 30, 30)
         for leaf in mixture.datasets for episode_length in leaf.trajectory_lengths
     )
     for index in {0, len(loaded) // 2, len(loaded) - 1, -1}:
@@ -54,12 +55,13 @@ def test_compact_index_round_trip_without_materializing_windows(tmp_path, length
         sample = loaded[index]
         leaf = mixture.datasets[sample["dataset_index"]]
         length_at_anchor = leaf.trajectory_lengths[leaf.trajectory_ids.index(sample["trajectory_id"])]
-        assert sample["start_index"] % 30 == 0
-        assert sample["anchor_indices"][-1] + 50 <= length_at_anchor
+        assert length_at_anchor > required
+        assert sample["start_index"] % 30 == 0 or sample["start_index"] == length_at_anchor - required
+        assert sample["sequence_valid_mask"] == tuple(a < length_at_anchor for a in sample["anchor_indices"])
     with np.load(path, allow_pickle=False) as archive:
         assert archive["spans"].shape == (len(original.spans), 4)
         assert archive["spans"].dtype == np.int64
-        assert len(original.spans) <= 3
+        assert len(original.spans) <= 6
 
 
 @pytest.mark.parametrize("changed", ["length", "path", "order", "sequence", "horizon", "anchor", "start", "verify"])
@@ -173,7 +175,7 @@ def test_builder_creates_all_seven_indices_without_fetching_data(monkeypatch, tm
     OmegaConf.save(cfg, config_path)
     lengths = [4, 8, 16, 32, 64, 128, 256]
     manifest = builder.build_indices(config_path, tmp_path, lengths)
-    assert manifest["full_windows_only"] is True
+    assert manifest["full_windows_only"] is False
     assert manifest["start_stride"] == 30
     assert [entry["sequence_length"] for entry in manifest["indices"]] == lengths
     assert manifest["total_windows"] == sum(entry["num_windows"] for entry in manifest["indices"])

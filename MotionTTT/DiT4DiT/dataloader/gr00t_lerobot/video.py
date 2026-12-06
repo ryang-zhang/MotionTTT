@@ -14,12 +14,26 @@
 # limitations under the License.
 
 
+import warnings
+
 import av
 import cv2
 import numpy as np
 
 import torch  # noqa: F401 # isort: skip
 import torchvision  # noqa: F401 # isort: skip
+
+# torchvision 0.22 deprecates the only IO implementation currently available
+# for this project's AV1 RoboColosseum videos. Suppress this exact UserWarning
+# until the backend is migrated to TorchCodec; do not hide unrelated warnings.
+warnings.filterwarnings(
+    "ignore",
+    message=(
+        r"The video decoding and encoding capabilities of torchvision "
+        r"are deprecated.*"
+    ),
+    category=UserWarning,
+)
 
 # Import decord with graceful fallback
 try:
@@ -52,8 +66,9 @@ def get_frames_by_indices(
     elif video_backend == "torchcodec":
         if not TORCHCODEC_AVAILABLE:
             raise ImportError("torchcodec is not available.")
+        num_threads = int(video_backend_kwargs.get("num_ffmpeg_threads", 1))
         decoder = torchcodec.decoders.VideoDecoder(
-            video_path, device="cpu", dimension_order="NHWC", num_ffmpeg_threads=0
+            video_path, device="cpu", dimension_order="NHWC", num_ffmpeg_threads=num_threads
         )
         return decoder.get_frames_at(indices=indices).data.numpy()
     elif video_backend == "opencv":
@@ -102,8 +117,9 @@ def get_frames_by_timestamps(
     elif video_backend == "torchcodec":
         if not TORCHCODEC_AVAILABLE:
             raise ImportError("torchcodec is not available.")
+        num_threads = int(video_backend_kwargs.get("num_ffmpeg_threads", 1))
         decoder = torchcodec.decoders.VideoDecoder(
-            video_path, device="cpu", dimension_order="NHWC", num_ffmpeg_threads=0
+            video_path, device="cpu", dimension_order="NHWC", num_ffmpeg_threads=num_threads
         )
         return decoder.get_frames_played_at(seconds=timestamps).data.numpy()
     elif video_backend == "opencv":

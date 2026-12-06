@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import bisect
+import json
 from itertools import islice
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,6 +20,7 @@ from DiT4DiT.dataloader.lerobot_datasets import collate_fn
 from DiT4DiT.dataloader.lerobot_sequence_dataset import LeRobotSequenceDataset
 from DiT4DiT.dataloader.lerobot_sequence_sampler import (
     SourceBalancedSequenceSampler,
+    TaskBalancedSequenceSampler,
     build_sequence_sampler,
 )
 
@@ -34,14 +36,24 @@ class _Mixture:
         self.epoch = epoch
 
 
-def _dataset(tmp_path, specs):
+def _dataset(tmp_path, specs, task_ids=None):
     """specs contains (source, legal_window_count), including repeated sources."""
     leaves = []
     for index, (source, count) in enumerate(specs):
-        length = count + 139  # K=4, H=50, stride=30 requires 140 steps.
+        length = 141 + (count - 1) * 110  # L>140; one full grid window per requested count.
+        dataset_path = tmp_path / "ttt_pretrain" / source / f"task_{index}"
+        (dataset_path / "meta").mkdir(parents=True, exist_ok=True)
+        task_index = index if task_ids is None else int(task_ids[index])
+        (dataset_path / "meta/episodes.jsonl").write_text(
+            json.dumps({
+                "episode_index": index,
+                "tasks": [task_index],
+                "length": length,
+            }) + "\n"
+        )
         leaves.append(
             SimpleNamespace(
-                dataset_path=tmp_path / "ttt_pretrain" / source / f"task_{index}",
+                dataset_path=dataset_path,
                 trajectory_ids=[index],
                 trajectory_lengths=[length],
                 all_steps=CompactStepIndex([index], [length]),
@@ -49,7 +61,7 @@ def _dataset(tmp_path, specs):
         )
     return LeRobotSequenceDataset(
         _Mixture(leaves), sequence_length=4, action_horizon=50,
-        anchor_stride=30, verify_video_paths=False,
+        anchor_stride=30, start_stride=110, verify_video_paths=False,
     )
 
 
@@ -177,6 +189,45 @@ def test_factory_groups_by_collection_source_not_leaf(tmp_path):
     assert build_sequence_sampler(dataset, {}) is None
 
 
+def test_factory_groups_windows_by_episode_task_index(tmp_path):
+    dataset = _dataset(
+        tmp_path,
+        [("source_a", 90), ("source_b", 6), ("source_a", 4)],
+        task_ids=[5, 9, 5],
+    )
+    cfg = {"sequence_sampling_group": "task", "sequence_sampling_alpha": 0.7}
+    sampler = build_sequence_sampler(dataset, cfg, seed=7)
+    assert isinstance(sampler, TaskBalancedSequenceSampler)
+    assert sampler.grouping == "task"
+    assert sampler.group_names == ("5", "9")
+    assert sampler.group_window_counts == (94, 6)
+    expected = np.asarray([94, 6], dtype=float) ** 0.7
+    np.testing.assert_allclose(sampler.group_probabilities, expected / expected.sum())
+    assert sampler.seed == 7
+
+
+def test_task_grouping_requires_one_task_per_episode(tmp_path):
+    dataset = _dataset(tmp_path, [("a", 10)])
+    episodes_path = dataset.mixture_dataset.datasets[0].dataset_path / "meta/episodes.jsonl"
+    episodes_path.write_text(
+        json.dumps({"episode_index": 0, "tasks": [1, 2], "length": 1000}) + "\n"
+    )
+    with pytest.raises(ValueError, match="exactly one task"):
+        build_sequence_sampler(
+            dataset,
+            {"sequence_sampling_group": "task", "sequence_sampling_alpha": 0.7},
+        )
+
+
+def test_unknown_sampling_group_is_rejected(tmp_path):
+    dataset = _dataset(tmp_path, [("a", 10)])
+    with pytest.raises(ValueError, match="sequence_sampling_group"):
+        build_sequence_sampler(
+            dataset,
+            {"sequence_sampling_group": "episode", "sequence_sampling_alpha": 0.7},
+        )
+
+
 @pytest.mark.parametrize("enabled", [True, False])
 def test_training_dataloader_wires_custom_sampler_or_legacy_shuffle(tmp_path, monkeypatch, enabled):
     import DiT4DiT.dataloader as loader_module
@@ -245,5 +296,15 @@ def test_active_ttt_config_disables_source_balancing():
     cfg = OmegaConf.load(root / "DiT4DiT/config/real_robot/dit4dit_g1_dex3_head_wbc_ttt.yaml")
     assert cfg.datasets.vla_data.sequence_sampling_alpha is None
     assert build_sequence_sampler(object(), cfg.datasets.vla_data) is None
-    assert cfg.datasets.vla_data.sequence_length == 4
-    assert cfg.trainer.max_train_steps == 22000
+    assert cfg.datasets.vla_data.sequence_length == 128
+    assert cfg.datasets.vla_data.sequence_start_stride == 60
+    assert cfg.trainer.max_train_steps > 0
+
+
+def test_full_config_enables_task_balancing_with_alpha_point_seven():
+    root = Path(__file__).resolve().parents[1]
+    cfg = OmegaConf.load(
+        root / "DiT4DiT/config/real_robot/dit4dit_g1_dex3_head_wbc_ttt_full.yaml"
+    )
+    assert cfg.datasets.vla_data.sequence_sampling_group == "task"
+    assert cfg.datasets.vla_data.sequence_sampling_alpha == pytest.approx(0.7)

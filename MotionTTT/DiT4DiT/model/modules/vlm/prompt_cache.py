@@ -51,15 +51,7 @@ def collect_lerobot_prompts(collection_dir: str | Path) -> list[str]:
     return sorted(prompts)
 
 
-def _same_model_id(cached: str, expected: str, aliases: dict[str, str] | None = None) -> bool:
-    # Explicit migration aliases preserve identity checks without editing the
-    # original manifest or tensor shards. Unrelated models still fail closed.
-    def migrate(value):
-        for old, new in sorted((aliases or {}).items(), key=lambda item: -len(item[0])):
-            if value == old or value.startswith(old.rstrip("/") + "/"):
-                return new.rstrip("/") + value[len(old.rstrip("/")):]
-        return value
-    cached, expected = migrate(cached), migrate(expected)
+def _same_model_id(cached: str, expected: str) -> bool:
     cached_path = Path(cached).expanduser()
     expected_path = Path(expected).expanduser()
     if cached_path.exists() and expected_path.exists():
@@ -79,12 +71,10 @@ class ShardedPromptEmbeddingCache:
         max_sequence_length: int,
         required_prompts: Iterable[str] | None = None,
         lru_size: int = 4,
-        model_path_aliases: dict[str, str] | None = None,
     ) -> None:
         if int(lru_size) <= 0:
             raise ValueError("prompt cache LRU size must be positive")
         self.cache_dir = Path(cache_dir).expanduser().resolve()
-        self.model_path_aliases = dict(model_path_aliases or {})
         manifest_path = self.cache_dir / "manifest.json"
         if not manifest_path.is_file():
             raise FileNotFoundError(f"Prompt cache manifest not found: {manifest_path}")
@@ -127,7 +117,7 @@ class ShardedPromptEmbeddingCache:
                 "Prompt cache revision mismatch: "
                 f"cache={manifest['revision']!r}, model={revision!r}"
             )
-        if not _same_model_id(str(manifest["model_id_or_path"]), str(model_id_or_path), self.model_path_aliases):
+        if not _same_model_id(str(manifest["model_id_or_path"]), str(model_id_or_path)):
             raise ValueError(
                 "Prompt cache model mismatch: "
                 f"cache={manifest['model_id_or_path']!r}, model={model_id_or_path!r}"
@@ -226,7 +216,6 @@ class ShardedPromptEmbeddingCache:
         if not _same_model_id(
             str(data.get("model_id_or_path")),
             str(self.manifest["model_id_or_path"]),
-            self.model_path_aliases,
         ):
             raise ValueError(f"Prompt shard model mismatch: {shard_path}")
         embeds = data["prompt_embeds"]

@@ -70,6 +70,30 @@ class DiT4DiT(baseframework):
         self.video_fm_only = (training_mode == "video")
 
         self.backbone_interface = get_backbone_model(config=self.config)
+        diffusion_cfg = (
+            getattr(config.framework.action_model, "diffusion_model_cfg", {})
+            if config is not None and not self.video_fm_only
+            else {}
+        )
+        sequence_tbptt_chunk_size = diffusion_cfg.get("ttt_tbptt_chunk_size")
+        if sequence_tbptt_chunk_size is not None and int(sequence_tbptt_chunk_size) <= 0:
+            raise ValueError("ttt_tbptt_chunk_size must be positive when enabled")
+        self.sequence_tbptt_chunk_size = (
+            None if sequence_tbptt_chunk_size is None
+            else int(sequence_tbptt_chunk_size)
+        )
+        self.compute_future_video_loss = bool(
+            getattr(
+                getattr(config.framework, "cosmos25", None),
+                "compute_future_video_loss",
+                False,
+            )
+        ) if config is not None else False
+        if self.sequence_tbptt_chunk_size is not None and self.compute_future_video_loss:
+            raise ValueError(
+                "Sequence TBPTT currently supports action-only loss; "
+                "disable compute_future_video_loss"
+            )
 
         # -------- Align DiT cross-attention dim with backbone output dim --------
         # GR00T ActionHead uses `diffusion_model_cfg.cross_attention_dim` to match vl_embs' last dim.
@@ -123,26 +147,28 @@ class DiT4DiT(baseframework):
             batch_size = len(flat_examples)
             sequence_length = 1
 
-        batch_images = [example["image"] for example in flat_examples]
-        instructions = [example["lang"] for example in flat_examples]
-
-        # Cosmos sees B*K independent decision-time videos. Its output is then
-        # reshaped back to [B, K, L, C] for the recurrent Action DiT scan.
-        backbone_inputs = self.backbone_interface.build_cosmos_inputs(
-            images=batch_images, instructions=instructions
+        backbone_chunk_size = (
+            self.sequence_tbptt_chunk_size * batch_size
+            if is_sequence_batch and self.sequence_tbptt_chunk_size is not None
+            else None
         )
-        with torch.autocast("cuda", dtype=torch.bfloat16):
-            backbone_outputs = self.backbone_interface(
-                **backbone_inputs,
-                output_attentions=False,
-                output_hidden_states=True,
-                return_dict=True,
-            )
-            if not self.video_fm_only:
-                last_hidden = backbone_outputs.hidden_states[-1]
-            else:
-                last_hidden = None
-            future_video_loss = getattr(backbone_outputs, "future_video_loss", None)
+        if backbone_chunk_size is not None and len(flat_examples) > backbone_chunk_size:
+            hidden_chunks = []
+            for start in range(0, len(flat_examples), backbone_chunk_size):
+                chunk_hidden, chunk_future_loss = self._forward_backbone(
+                    flat_examples[start:start + backbone_chunk_size]
+                )
+                if chunk_future_loss is not None:
+                    raise RuntimeError(
+                        "Chunked backbone forward cannot aggregate future-video loss"
+                    )
+                hidden_chunks.append(chunk_hidden)
+            # Cosmos is frozen and stateless per decision. Concatenation keeps
+            # the existing B-major/K-minor scan order while bounding peak memory.
+            last_hidden = torch.cat(hidden_chunks, dim=0)
+            future_video_loss = None
+        else:
+            last_hidden, future_video_loss = self._forward_backbone(flat_examples)
 
         if self.video_fm_only:
             if future_video_loss is None:
@@ -176,7 +202,10 @@ class DiT4DiT(baseframework):
                 device=last_hidden.device,
             )
 
-        with torch.autocast("cuda", dtype=torch.float32):
+        action_autocast_dtype = (
+            torch.bfloat16 if getattr(self.action_model, "is_ode_head", False) else torch.float32
+        )
+        with torch.autocast("cuda", dtype=action_autocast_dtype):
             actions = torch.as_tensor(
                 np.asarray(actions), device=last_hidden.device, dtype=last_hidden.dtype
             )
@@ -198,9 +227,32 @@ class DiT4DiT(baseframework):
                     dtype=torch.bool,
                 )
 
-            repeated_diffusion_steps = int(
-                self.config.trainer.repeated_diffusion_steps
+            is_ode_head = bool(getattr(self.action_model, "is_ode_head", False))
+            repeated_diffusion_steps = (
+                1
+                if is_ode_head
+                else int(self.config.trainer.repeated_diffusion_steps)
             )
+            ode_train_kwargs = {}
+            if is_ode_head:
+                if "prev_action" in flat_examples[0]:
+                    ode_train_kwargs["prev_actions"] = torch.as_tensor(
+                        np.asarray([ex["prev_action"] for ex in flat_examples]),
+                        device=last_hidden.device,
+                        dtype=torch.float32,
+                    )
+                if "prev_action_mask" in flat_examples[0]:
+                    ode_train_kwargs["prev_action_mask"] = torch.as_tensor(
+                        np.asarray([ex["prev_action_mask"] for ex in flat_examples]),
+                        device=last_hidden.device,
+                        dtype=torch.bool,
+                    )
+                if "is_episode_start" in flat_examples[0]:
+                    ode_train_kwargs["is_episode_start"] = torch.as_tensor(
+                        [bool(ex["is_episode_start"]) for ex in flat_examples],
+                        device=last_hidden.device,
+                        dtype=torch.bool,
+                    )
 
             if is_sequence_batch:
                 last_hidden = last_hidden.reshape(
@@ -239,6 +291,34 @@ class DiT4DiT(baseframework):
                         batch_size, sequence_length
                     )
 
+                tail_kwargs = {}
+                if "sequence_valid" in flat_examples[0]:
+                    tail_kwargs["sequence_valid_mask"] = torch.as_tensor(
+                        [ex["sequence_valid"] for ex in flat_examples], device=last_hidden.device,
+                        dtype=torch.bool).reshape(batch_size, sequence_length)
+                if "action_time_mask" in flat_examples[0]:
+                    tail_kwargs["action_time_mask"] = torch.as_tensor(
+                        np.stack([ex["action_time_mask"] for ex in flat_examples]),
+                        device=last_hidden.device, dtype=torch.bool).reshape(batch_size, sequence_length, -1)
+                if is_ode_head:
+                    if "prev_actions" in ode_train_kwargs:
+                        ode_train_kwargs["prev_actions"] = ode_train_kwargs["prev_actions"].reshape(
+                            batch_size, sequence_length, -1
+                        )
+                    if "prev_action_mask" in ode_train_kwargs:
+                        ode_train_kwargs["prev_action_mask"] = ode_train_kwargs["prev_action_mask"].reshape(
+                            batch_size, sequence_length, -1
+                        )
+                    if "is_episode_start" in ode_train_kwargs:
+                        ode_train_kwargs["is_episode_start"] = ode_train_kwargs["is_episode_start"].reshape(
+                            batch_size, sequence_length
+                        )
+                    if "anchor_indices" in examples and examples["anchor_indices"] is not None:
+                        ode_train_kwargs["anchor_indices"] = torch.as_tensor(
+                            examples["anchor_indices"],
+                            device=last_hidden.device,
+                            dtype=torch.long,
+                        )
                 action_result = self.action_model.forward_sequence(
                     vl_embs=last_hidden,
                     actions=actions_target,
@@ -248,41 +328,55 @@ class DiT4DiT(baseframework):
                     embodiment_id=embodiment_id,
                     repeated_diffusion_steps=repeated_diffusion_steps,
                     return_diagnostics=True,
+                    **tail_kwargs,
+                    **ode_train_kwargs,
                 )
             else:
-                actions_target = actions_target.repeat(
-                    repeated_diffusion_steps, 1, 1
-                )
-                repeated_hidden = last_hidden.repeat(
-                    repeated_diffusion_steps, 1, 1
-                )
-                action_mask = action_mask.repeat(
-                    repeated_diffusion_steps, 1, 1
-                )
-                repeated_state = (
-                    state_tensor.repeat(repeated_diffusion_steps, 1, 1)
-                    if state_tensor is not None
-                    else None
-                )
-                repeated_state_mask = (
-                    state_mask_tensor.repeat(repeated_diffusion_steps, 1, 1)
-                    if state_mask_tensor is not None
-                    else None
-                )
-                repeated_embodiment_id = (
-                    embodiment_id.repeat(repeated_diffusion_steps)
-                    if embodiment_id is not None
-                    else None
-                )
-                action_result = self.action_model(
-                    vl_embs=repeated_hidden,
-                    actions=actions_target,
-                    action_mask=action_mask,
-                    state=repeated_state,
-                    state_mask=repeated_state_mask,
-                    embodiment_id=repeated_embodiment_id,
-                    return_diagnostics=True,
-                )
+                if is_ode_head:
+                    action_result = self.action_model(
+                        vl_embs=last_hidden,
+                        actions=actions_target,
+                        action_mask=action_mask,
+                        state=state_tensor,
+                        state_mask=state_mask_tensor,
+                        embodiment_id=embodiment_id,
+                        return_diagnostics=True,
+                        **ode_train_kwargs,
+                    )
+                else:
+                    actions_target = actions_target.repeat(
+                        repeated_diffusion_steps, 1, 1
+                    )
+                    repeated_hidden = last_hidden.repeat(
+                        repeated_diffusion_steps, 1, 1
+                    )
+                    action_mask = action_mask.repeat(
+                        repeated_diffusion_steps, 1, 1
+                    )
+                    repeated_state = (
+                        state_tensor.repeat(repeated_diffusion_steps, 1, 1)
+                        if state_tensor is not None
+                        else None
+                    )
+                    repeated_state_mask = (
+                        state_mask_tensor.repeat(repeated_diffusion_steps, 1, 1)
+                        if state_mask_tensor is not None
+                        else None
+                    )
+                    repeated_embodiment_id = (
+                        embodiment_id.repeat(repeated_diffusion_steps)
+                        if embodiment_id is not None
+                        else None
+                    )
+                    action_result = self.action_model(
+                        vl_embs=repeated_hidden,
+                        actions=actions_target,
+                        action_mask=action_mask,
+                        state=repeated_state,
+                        state_mask=repeated_state_mask,
+                        embodiment_id=repeated_embodiment_id,
+                        return_diagnostics=True,
+                    )
 
             if isinstance(action_result, tuple):
                 action_loss, action_diagnostics = action_result
@@ -295,6 +389,38 @@ class DiT4DiT(baseframework):
             out["future_video_loss"] = future_video_loss
         return out
 
+    def _forward_backbone(self, flat_examples):
+        """Encode a flat list of decision-time examples with Cosmos."""
+        batch_images = [example["image"] for example in flat_examples]
+        instructions = [example["lang"] for example in flat_examples]
+
+        backbone_mask_kwargs = {}
+        if "video_frame_mask" in flat_examples[0]:
+            backbone_mask_kwargs["video_frame_masks"] = [
+                ex["video_frame_mask"] for ex in flat_examples
+            ]
+        backbone_inputs = self.backbone_interface.build_cosmos_inputs(
+            images=batch_images,
+            instructions=instructions,
+            **backbone_mask_kwargs,
+        )
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            backbone_outputs = self.backbone_interface(
+                **backbone_inputs,
+                output_attentions=False,
+                output_hidden_states=True,
+                return_dict=True,
+            )
+            last_hidden = (
+                backbone_outputs.hidden_states[-1]
+                if not self.video_fm_only
+                else None
+            )
+            future_video_loss = getattr(
+                backbone_outputs, "future_video_loss", None
+            )
+        return last_hidden, future_video_loss
+
     # MotionTTT performs a real inner-loop gradient with torch.func.grad while
     # predicting.  inference_mode would suppress that update and advance only
     # the state's step counter; no_grad still avoids building the outer graph
@@ -305,9 +431,7 @@ class DiT4DiT(baseframework):
         examples: List[dict],
         ttt_states=None,
         return_ttt_states: bool = False,
-        ttt_update_mode: str = "per_decision",
-        rtc_committed_actions=None,
-        rtc_soft_commit_steps: int = 0,
+        ttt_update_mode: Optional[str] = None,
         **kwargs: str,
     ):
         """
@@ -335,7 +459,11 @@ class DiT4DiT(baseframework):
         train_obs_image_size = getattr(self.config.datasets.vla_data, "image_size", None)
 
         # Step 1: backbone input format
-        backbone_inputs = self.backbone_interface.build_cosmos_inputs(images=batch_images, instructions=instructions)
+        backbone_mask_kwargs = {}
+        if "video_frame_mask" in examples[0]:
+            backbone_mask_kwargs["video_frame_masks"] = [ex["video_frame_mask"] for ex in examples]
+        backbone_inputs = self.backbone_interface.build_cosmos_inputs(
+            images=batch_images, instructions=instructions, **backbone_mask_kwargs)
         with torch.autocast("cuda", dtype=torch.bfloat16):
             backbone_outputs = self.backbone_interface(
                 **backbone_inputs,
@@ -358,53 +486,130 @@ class DiT4DiT(baseframework):
                 device=last_hidden.device,
             )
 
-        # Match the expert's parameter dtype; a bf16 backbone can condition an
-        # fp32 expert/fast-memory without relying on unsupported fp32 autocast.
-        expert_dtype = next(self.action_model.parameters(), last_hidden).dtype
-        last_hidden = last_hidden.to(dtype=expert_dtype)
-        if state is not None:
-            state = state.to(dtype=expert_dtype)
-        action_mask = None
-        if any("action_mask" in ex for ex in examples):
-            if not all("action_mask" in ex for ex in examples):
-                raise ValueError("Every example must provide action_mask when masking is enabled")
-            action_mask = torch.as_tensor(
-                np.stack([ex["action_mask"] for ex in examples]),
-                device=last_hidden.device, dtype=torch.bool,
+        prediction_kwargs = {}
+        if ttt_update_mode is not None:
+            prediction_kwargs["ttt_update_mode"] = ttt_update_mode
+        if "sequence_valid" in examples[0]:
+            prediction_kwargs["sequence_valid_mask"] = torch.as_tensor(
+                [ex["sequence_valid"] for ex in examples], dtype=torch.bool, device=last_hidden.device)
+        if "action_time_mask" in examples[0]:
+            prediction_kwargs["action_time_mask"] = torch.as_tensor(
+                np.stack([ex["action_time_mask"] for ex in examples]), dtype=torch.bool, device=last_hidden.device)
+        is_ode_head = bool(getattr(self.action_model, "is_ode_head", False))
+        return_velocities = bool(kwargs.get("return_velocities", False)) if is_ode_head else False
+        if is_ode_head:
+            if "state_mask" in examples[0]:
+                prediction_kwargs["state_mask"] = torch.as_tensor(
+                    np.asarray([ex["state_mask"] for ex in examples]),
+                    dtype=torch.bool,
+                    device=last_hidden.device,
+                )
+            if "action_dim_mask" not in kwargs or kwargs["action_dim_mask"] is None:
+                derived_dim_masks = []
+                for ex in examples:
+                    if "action_dim_mask" in ex and ex["action_dim_mask"] is not None:
+                        dm_arr = np.asarray(ex["action_dim_mask"], dtype=bool)
+                    elif "prev_action_mask" in ex and ex["prev_action_mask"] is not None:
+                        dm_arr = np.asarray(ex["prev_action_mask"], dtype=bool)
+                    elif "action_mask" in ex and ex["action_mask"] is not None:
+                        am_arr = np.asarray(ex["action_mask"], dtype=bool)
+                        dm_arr = am_arr.any(axis=0) if am_arr.ndim >= 2 else am_arr
+                    else:
+                        dm_arr = None
+                    derived_dim_masks.append(dm_arr)
+                if all(m is not None for m in derived_dim_masks):
+                    prediction_kwargs["action_dim_mask"] = torch.as_tensor(
+                        np.asarray(derived_dim_masks),
+                        dtype=torch.bool,
+                        device=last_hidden.device,
+                    )
+            if "prev_action" in examples[0] and "prev_action" not in kwargs and "committed_last_action" not in kwargs:
+                prediction_kwargs["prev_action"] = torch.as_tensor(
+                    np.asarray([ex["prev_action"] for ex in examples]),
+                    dtype=torch.float32,
+                    device=last_hidden.device,
+                )
+            if "prev_action_known_mask" in examples[0] and "prev_action_known_mask" not in kwargs:
+                prediction_kwargs["prev_action_known_mask"] = torch.as_tensor(
+                    np.asarray([ex["prev_action_known_mask"] for ex in examples]),
+                    dtype=torch.bool,
+                    device=last_hidden.device,
+                )
+            if "raw_state" in examples[0] and "raw_state" not in kwargs:
+                prediction_kwargs["raw_state"] = torch.as_tensor(
+                    np.asarray([ex["raw_state"] for ex in examples]),
+                    dtype=torch.float32,
+                    device=last_hidden.device,
+                )
+            ode_passthrough_keys = (
+                "action_dim_mask",
+                "prev_action",
+                "committed_last_action",
+                "prev_action_known_mask",
+                "prev_executed_steps",
+                "advance_steps",
+                "execution_horizon",
+                "deploy_hz",
+                "target_control_hz",
+                "infer_horizon",
+                "infer_solver",
+                "infer_stride",
+                "infer_substeps",
+                "raw_state",
+                "norm_stats",
+                "unnorm_key",
+                "diversity_infer_mode",
+                "return_velocities",
             )
-        prediction_options = {}
-        if action_mask is not None:
-            prediction_options["action_mask"] = action_mask
-        if ttt_update_mode != "per_decision":
-            prediction_options["ttt_update_mode"] = ttt_update_mode
-        if rtc_committed_actions is not None:
-            rtc_tensor = torch.as_tensor(
-                np.asarray(rtc_committed_actions),
-                device=last_hidden.device, dtype=expert_dtype,
-            )
-            if rtc_tensor.ndim == 2:
-                rtc_tensor = rtc_tensor.unsqueeze(0)
-            prediction_options["rtc_committed_actions"] = rtc_tensor
-            prediction_options["rtc_soft_commit_steps"] = int(rtc_soft_commit_steps)
+            for key in ode_passthrough_keys:
+                if key in kwargs and kwargs[key] is not None:
+                    val = kwargs[key]
+                    if key in ("prev_action", "committed_last_action", "raw_state"):
+                        val = (
+                            val.to(device=last_hidden.device, dtype=torch.float32)
+                            if torch.is_tensor(val)
+                            else torch.as_tensor(np.asarray(val), dtype=torch.float32, device=last_hidden.device)
+                        )
+                    elif key in ("prev_action_known_mask", "action_dim_mask"):
+                        val = (
+                            val.to(device=last_hidden.device, dtype=torch.bool)
+                            if torch.is_tensor(val)
+                            else torch.as_tensor(np.asarray(val), dtype=torch.bool, device=last_hidden.device)
+                        )
+                    prediction_kwargs[key] = val
+            if "norm_stats" not in prediction_kwargs and getattr(self, "norm_stats", None) is not None:
+                prediction_kwargs["norm_stats"] = self.norm_stats
+
         # Step 4: Action Expert Forward
-        with torch.autocast("cuda", enabled=False):
+        action_autocast_dtype = (
+            torch.bfloat16 if getattr(self.action_model, "is_ode_head", False) else torch.float32
+        )
+        with torch.autocast("cuda", dtype=action_autocast_dtype):
             action_result = self.action_model.predict_action(
                 last_hidden,
                 state,
                 embodiment_id=embodiment_id,
                 ttt_states=ttt_states,
                 return_ttt_states=return_ttt_states,
-                **prediction_options,
+                **prediction_kwargs,
             )
 
         next_ttt_states = None
-        if return_ttt_states:
+        pred_velocities = None
+        if return_velocities:
+            if return_ttt_states:
+                pred_actions, pred_velocities, next_ttt_states = action_result
+            else:
+                pred_actions, pred_velocities = action_result
+        elif return_ttt_states:
             pred_actions, next_ttt_states = action_result
         else:
             pred_actions = action_result
 
-        normalized_actions = pred_actions.detach().float().cpu().numpy()
+        normalized_actions = pred_actions.detach().cpu().numpy()
         result = {"normalized_actions": normalized_actions}
+        if pred_velocities is not None:
+            result["action_velocities"] = pred_velocities.detach().cpu().numpy()
         if return_ttt_states:
             # Keep GPU fast weights out of transport dictionaries.  The policy
             # server owns them and only serializes ``result`` to clients.

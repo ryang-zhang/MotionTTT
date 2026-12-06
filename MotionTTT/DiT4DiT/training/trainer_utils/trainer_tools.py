@@ -116,35 +116,46 @@ def build_param_lr_groups(model, cfg):
     frozen_params = set()
     param_groups = []
 
+    def _resolve_params(root, dotted_path):
+        target = root
+        for attr in dotted_path.split("."):
+            target = getattr(target, attr)
+        if isinstance(target, torch.nn.Parameter):
+            return [target]
+        if target is None:
+            return []
+        return list(target.parameters())
+
     for freeze_path in freeze_patterns:
-        module = model
         try:
-            for attr in freeze_path.split("."):
-                module = getattr(module, attr)
-            frozen_params.update(id(p) for p in module.parameters())
+            frozen_params.update(id(p) for p in _resolve_params(model, freeze_path))
         except AttributeError:
             print(f"⚠️ freeze module path does not exist: {freeze_path}")
             continue
 
-    for module_name, lr in lr_cfg.items():
-        if module_name == "base":
-            continue
-        # try to find the module under vla by module_name (support nested paths)
-        module = model
+    # Sort descending by module-path depth so child overrides (e.g. action_model.vector_field)
+    # always claim their parameters before parent paths (e.g. action_model), preventing
+    # duplicate parameters across optimizer param groups regardless of YAML ordering.
+    lr_items = [
+        (idx, module_name, lr)
+        for idx, (module_name, lr) in enumerate(lr_cfg.items())
+        if module_name != "base"
+    ]
+    lr_items.sort(key=lambda item: (-len(item[1].split(".")), item[0]))
+
+    for _, module_name, lr in lr_items:
         try:
-            for attr in module_name.split("."):
-                module = getattr(module, attr)
-            # filter out frozen parameters
+            raw_params = _resolve_params(model, module_name)
             params = [
                 p
-                for p in module.parameters()
-                if p.requires_grad and id(p) not in frozen_params
+                for p in raw_params
+                if p.requires_grad and id(p) not in frozen_params and id(p) not in used_params
             ]
-            if params:  # only add param group if there are trainable parameters
+            if params:
                 param_groups.append({"params": params, "lr": lr, "name": module_name})
                 used_params.update(id(p) for p in params)
         except AttributeError:
-            ReferenceError(f"⚠️ module path `{module_name}` not found in vla")
+            logger.warning(f"⚠️ module path `{module_name}` not found in model")
 
     # assign base learning rate to the remaining unused parameters (exclude frozen ones)
     other_params = [
@@ -333,21 +344,119 @@ class TrainerUtils:
         return num_params, num_trainable_params
 
     @staticmethod
-    def load_pretrained_backbones(model, checkpoint_path=None, reload_modules=None):
+    def _load_fm_to_ode_migration(model, checkpoint: dict, rank: int = 0) -> None:
+        """Strictly migrate a FlowmatchingActionHead checkpoint into ODEActionHead.
+
+        Preserves 100% of ``backbone_interface.*``, ``action_model.model.*``
+        (16 DiT blocks + 8 TTTLayers + timestep_encoder + proj_out_1/2),
+        ``action_model.register_tokens``, and shape-compatible
+        ``action_model.state_encoder.*`` (supporting single-emb MLP -> multi-emb
+        CategorySpecificMLP broadcast warm-start). Fails loudly if any shared
+        key is missing or any non-allowlisted key is unexpected.
+        """
+        model_sd = model.state_dict()
+        filtered_ckpt = dict(checkpoint)
+
+        # Optional warm-start: single-emb MLP state_encoder -> multi-emb CategorySpecificMLP
+        se_l1_w = "action_model.state_encoder.layer1.weight"
+        se_l1_W = "action_model.state_encoder.layer1.W"
+        if se_l1_w in filtered_ckpt and se_l1_W in model_sd:
+            for layer_idx in ("layer1", "layer2"):
+                w_key = f"action_model.state_encoder.{layer_idx}.weight"
+                b_key = f"action_model.state_encoder.{layer_idx}.bias"
+                W_key = f"action_model.state_encoder.{layer_idx}.W"
+                B_key = f"action_model.state_encoder.{layer_idx}.b"
+                if w_key in filtered_ckpt and W_key in model_sd:
+                    w_t = filtered_ckpt[w_key].transpose(0, 1)  # (in, out)
+                    if tuple(w_t.shape) == tuple(model_sd[W_key].shape[1:]):
+                        n_cat = model_sd[W_key].shape[0]
+                        filtered_ckpt[W_key] = w_t.unsqueeze(0).expand(n_cat, -1, -1).contiguous()
+                        filtered_ckpt.pop(w_key)
+                if b_key in filtered_ckpt and B_key in model_sd:
+                    b_v = filtered_ckpt[b_key]
+                    if tuple(b_v.shape) == tuple(model_sd[B_key].shape[1:]):
+                        n_cat = model_sd[B_key].shape[0]
+                        filtered_ckpt[B_key] = b_v.unsqueeze(0).expand(n_cat, -1).contiguous()
+                        filtered_ckpt.pop(b_key)
+
+        # Drop shape-mismatched state_encoder keys cleanly (e.g. HUMANO state_dim change).
+        skipped_state_enc = []
+        for key in list(filtered_ckpt.keys()):
+            if key.startswith("action_model.state_encoder.") and key in model_sd:
+                if tuple(filtered_ckpt[key].shape) != tuple(model_sd[key].shape):
+                    skipped_state_enc.append(key)
+                    filtered_ckpt.pop(key)
+
+        incompatible = model.load_state_dict(filtered_ckpt, strict=False)
+        missing_keys = list(incompatible.missing_keys)
+        unexpected_keys = list(incompatible.unexpected_keys)
+
+        allowed_missing_prefixes = (
+            "action_model.cond_readout.",
+            "action_model.vector_field.",
+            "action_model.init_action_head.",
+            "action_model.diversity_head.",
+        )
+        allowed_missing_exact = {"action_model.ode_query_tokens"}
+        if skipped_state_enc:
+            allowed_missing_prefixes = (*allowed_missing_prefixes, "action_model.state_encoder.")
+
+        allowed_unexpected_prefixes = (
+            "action_model.action_encoder.",
+            "action_model.action_decoder.",
+            "action_model.position_embedding.",
+        )
+        state_enc_absent = not any(k.startswith("action_model.state_encoder.") for k in model_sd)
+        if state_enc_absent or skipped_state_enc:
+            allowed_unexpected_prefixes = (*allowed_unexpected_prefixes, "action_model.state_encoder.")
+
+        bad_missing = [
+            k for k in missing_keys
+            if k not in allowed_missing_exact and not k.startswith(allowed_missing_prefixes)
+        ]
+        bad_unexpected = [
+            k for k in unexpected_keys
+            if not k.startswith(allowed_unexpected_prefixes)
+        ]
+        if bad_missing or bad_unexpected:
+            raise RuntimeError(
+                "FM->ODE checkpoint migration verification failed! "
+                f"Disallowed missing keys ({len(bad_missing)}): {bad_missing[:10]}; "
+                f"Disallowed unexpected keys ({len(bad_unexpected)}): {bad_unexpected[:10]}"
+            )
+        if rank == 0:
+            loaded_count = len(model_sd) - len(missing_keys)
+            print(
+                f"✅ Verified FM->ODE migration: {loaded_count}/{len(model_sd)} model keys loaded strictly, "
+                f"{len(missing_keys)} fresh ODE keys, {len(unexpected_keys)} retired FM keys skipped"
+            )
+
+    @staticmethod
+    def load_pretrained_backbones(
+        model,
+        checkpoint_path=None,
+        reload_modules=None,
+        checkpoint_load_mode: str = "flexible",
+    ):
         """
         load checkpoint:
-        - if reload_modules is set, load by path part
-        - otherwise → load the entire model parameters (overwrite model)
-
-        return:
-            replace, loaded_modules: list of module paths that successfully loaded parameters; if global load, then ["<full_model>"]
+        - if reload_modules is set, load by path part (supports both nn.Module and nn.Parameter)
+        - otherwise load according to ``checkpoint_load_mode``:
+          ``"flexible"`` (default strict=False), ``"strict"`` (strict=True),
+          or ``"fm_to_ode_migration"`` (strict shared-key verification for FM -> ODE).
         """
         if not checkpoint_path:
-            return []
+            return model
+        mode = str(checkpoint_load_mode or "flexible").lower()
+        if mode not in ("flexible", "strict", "fm_to_ode_migration"):
+            raise ValueError(
+                f"Unsupported checkpoint_load_mode={checkpoint_load_mode!r}; "
+                "expected 'flexible', 'strict', or 'fm_to_ode_migration'"
+            )
         rank = dist.get_rank() if dist.is_available() and dist.is_initialized() else 0
         world_size = dist.get_world_size() if dist.is_available() and dist.is_initialized() else 1
         if rank == 0:
-            print(f"📦 loading checkpoint: {checkpoint_path}")
+            print(f"📦 loading checkpoint: {checkpoint_path} (mode={mode})")
 
         loaded_modules = []
         # Serialize checkpoint loading across ranks to avoid peak CPU memory
@@ -368,30 +477,53 @@ class TrainerUtils:
                     module_paths = [p.strip() for p in reload_modules.split(",") if p.strip()]
                     for path in module_paths:
                         sub_modules = path.split(".")
-                        module = model
+                        target = model
                         try:
                             for module_name in sub_modules:
-                                module = getattr(module, module_name)
-                            prefix = path + "."
-                            sub_state_dict = {
-                                k[len(prefix):]: v for k, v in checkpoint.items() if k.startswith(prefix)
-                            }
-                            if sub_state_dict:
-                                module.load_state_dict(sub_state_dict, strict=True)
-                                if rank == 0:
-                                    print(f"✅ parameters loaded to module '{path}'")
-                                loaded_modules.append(path)
+                                target = getattr(target, module_name)
+                            if isinstance(target, torch.nn.Parameter):
+                                if path in checkpoint:
+                                    src = checkpoint[path]
+                                    if tuple(src.shape) != tuple(target.shape):
+                                        raise RuntimeError(
+                                            f"Shape mismatch loading parameter '{path}': "
+                                            f"ckpt {tuple(src.shape)} vs model {tuple(target.shape)}"
+                                        )
+                                    with torch.no_grad():
+                                        target.copy_(src.to(device=target.device, dtype=target.dtype))
+                                    if rank == 0:
+                                        print(f"✅ parameter loaded to '{path}'")
+                                    loaded_modules.append(path)
+                                elif rank == 0:
+                                    print(f"⚠️ parameter not found in checkpoint '{path}'")
                             else:
-                                if rank == 0:
-                                    print(f"⚠️ parameters not found in checkpoint '{path}'")
+                                prefix = path + "."
+                                sub_state_dict = {
+                                    k[len(prefix):]: v for k, v in checkpoint.items() if k.startswith(prefix)
+                                }
+                                if sub_state_dict:
+                                    target.load_state_dict(sub_state_dict, strict=True)
+                                    if rank == 0:
+                                        print(f"✅ parameters loaded to module '{path}'")
+                                    loaded_modules.append(path)
+                                else:
+                                    if rank == 0:
+                                        print(f"⚠️ parameters not found in checkpoint '{path}'")
                         except AttributeError:
                             if rank == 0:
                                 print(f"❌ cannot find module path: {path}")
                 else:  # full load
                     try:
-                        model.load_state_dict(checkpoint, strict=False)
-                        if rank == 0:
-                            print("✅ loaded <full_model> model parameters")
+                        if mode == "fm_to_ode_migration":
+                            TrainerUtils._load_fm_to_ode_migration(model, checkpoint, rank=rank)
+                        elif mode == "strict":
+                            model.load_state_dict(checkpoint, strict=True)
+                            if rank == 0:
+                                print("✅ loaded <full_model> model parameters (strict=True)")
+                        else:
+                            model.load_state_dict(checkpoint, strict=False)
+                            if rank == 0:
+                                print("✅ loaded <full_model> model parameters")
                         loaded_modules = ["<full_model>"]
                     except Exception as e:
                         raise RuntimeError(f"❌ loading full model failed: {e}")
